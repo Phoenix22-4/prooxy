@@ -1,7 +1,7 @@
 'use strict';
 // node tests\run-tests.js   - starts a fake provider and the proxy on spare ports, then checks the v5.0 behaviour. No internet needed.
-const http = require('http'), path = require('path'), fs = require('fs'), os = require('os'), { spawn } = require('child_process');
-const { server: mock, state } = require('./mock-provider');
+const http = require('http'), path = require('path'), fs = require('fs'), os = require('os'), { spawn, spawnSync } = require('child_process');
+const { server: mock, state, LONG } = require('./mock-provider');
 let pass = 0, fail = 0;
 const ok = (c, name, extra) => { if (c) { pass++; console.log('  ok    ' + name); } else { fail++; console.log('  FAIL  ' + name + (extra ? '  -> ' + extra : '')); } };
 const post = (port, p, body) => new Promise((resolve, reject) => {
@@ -24,24 +24,32 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 (async () => {
   await new Promise((r) => mock.listen(0, '127.0.0.1', r));
   const mport = mock.address().port, base = 31000 + Math.floor(Math.random() * 2000);
-  const live = { thinkLiveMinChars: 100, tiers: { sonnet: { thinkStyle: 'full', thinkChars: 5000, summary: 'auto', effort: 'client', verbosity: 'medium' } } };
+  const live = { prices: { 'gpt-test': { in: 2, out: 10, cache: 0.1 }, 'gpt-test-full-rate': { in: 4, out: 20 } } };
   const A = startProxy(base, mport, {}, live); await wait(900);
   const msg = (extra) => ({ model: 'gpt-test', max_tokens: 4000, stream: true, thinking: { type: 'enabled', budget_tokens: 8000 }, tools: [READ], messages: [{ role: 'user', content: 'read a.txt' }], ...extra });
 
   console.log('1. Responses: reasoning is captured and streamed live');
   state.mode = {};
-  let r = await post(base, '/v1/messages', msg()), ev = events(r.text);
+  let r = await post(base, '/v1/messages', msg({ thinking: undefined })), ev = events(r.text);
   ok(r.status === 200, 'status 200', r.text.slice(0, 200));
   const starts = ev.filter((e) => e.type === 'content_block_start').map((e) => e.content_block.type);
   ok(starts[0] === 'thinking' && starts.includes('tool_use'), 'thinking block first, then tool_use', starts.join(','));
   const thinkDeltas = ev.filter((e) => e.delta && e.delta.type === 'thinking_delta');
-  ok(thinkDeltas.length >= 2, 'thinking streamed in several pieces (live)', String(thinkDeltas.length));
+  ok(state.last.body.reasoning?.summary === 'auto', 'Responses requests a reasoning summary for a custom model');
+  ok(thinkDeltas.length === 2 && thinkDeltas.map((e) => e.delta.thinking).join('') === LONG,
+    'default thinking streams every provider delta without shortening it');
   const sigEv = ev.find((e) => e.delta && e.delta.type === 'signature_delta');
   const sig = sigEv && sigEv.delta.signature, dec = sig && sig.startsWith('gpx1.') ? decode(sig) : null;
   ok(dec && dec.r && dec.r[0].encrypted_content === 'ENC123' && dec.m === 'gpt-test', 'signature carries the encrypted reasoning item');
   ok(state.last.body.include && state.last.body.include[0] === 'reasoning.encrypted_content' && state.last.body.store === false, 'request asked for encrypted reasoning (store=false)');
   const tu = ev.find((e) => e.content_block && e.content_block.type === 'tool_use'), tj = ev.filter((e) => e.delta && e.delta.type === 'input_json_delta').map((e) => e.delta.partial_json).join('');
   ok(tu && JSON.parse(tj).limit === 5, 'tool argument "5" repaired to number 5', tj);
+  const usageLog = await get(base, '/admin/logs?arg=1');
+  ok(usageLog.text.includes('input=120 tok output=40 tok') && usageLog.text.includes('est. $0.00046'),
+    'completed request log uses inclusive provider input, output and the cache-discounted estimate', usageLog.text);
+  const measured = JSON.parse((await get(base, '/api/state')).text).cost.find((row) => row.model === 'gpt-test');
+  ok(measured?.in === 120 && measured.cached === 100 && measured.out === 40 && measured.priced
+    && Math.abs(measured.usd - 0.00046) < 1e-10, 'dashboard uses the same reported counts and estimated spend');
 
   console.log('2. Responses: reasoning is sent back after the tool result');
   const second = msg({ messages: [{ role: 'user', content: 'read a.txt' }, { role: 'assistant', content: [{ type: 'thinking', thinking: 'x', signature: sig }, { type: 'tool_use', id: 'call_1', name: 'Read', input: { file_path: 'a.txt' } }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: 'hello' }] }], tool_choice: { type: 'auto', disable_parallel_tool_use: true } });
@@ -76,10 +84,50 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   ev = events(r.text);
   const txt = ev.filter((e) => e.delta && e.delta.type === 'text_delta').map((e) => e.delta.text).join(''), md = ev.find((e) => e.type === 'message_delta');
   ok(txt === 'Hello world ' && md.delta.stop_reason === 'stop_sequence' && md.delta.stop_sequence === 'STOP', 'stop sequence cut the text and was reported', JSON.stringify(txt) + ' ' + JSON.stringify(md.delta));
+  ok(md.usage.input_tokens === 20 && md.usage.cache_read_input_tokens === 100 && md.usage.output_tokens === 40,
+    'Claude Code receives both cached and uncached input tokens for context tracking');
   state.mode = { noTool: true };
   r = await post(base, '/v1/messages', msg({ stream: false }));
   let j = JSON.parse(r.text);
-  ok(j.content[0].type === 'thinking' && j.content[0].signature.startsWith('gpx1.') && j.content.some((c) => c.type === 'text' && c.text === 'All done.'), 'stream:false client gets thinking + text', r.text.slice(0, 200));
+  ok(j.content[0].type === 'thinking' && j.content[0].thinking === LONG && j.content[0].signature.startsWith('gpx1.') && j.content.some((c) => c.type === 'text' && c.text === 'All done.'), 'stream:false client gets the full thinking and text', r.text.slice(0, 200));
+  state.mode = { singleReply: true, omitUsage: true };
+  r = await post(base, '/v1/messages', msg({ stream: false }));
+  const estimated = await get(base, '/admin/logs?arg=1');
+  ok(r.status === 200 && /input=~\d+/.test(estimated.text) && !estimated.text.includes('est. $'),
+    'missing provider usage leaves a labeled input estimate and no price', estimated.text);
+  state.mode = { singleReply: true, omitCacheUsage: true };
+  r = await post(base, '/v1/messages', msg({ stream: false }));
+  const unknownCache = await get(base, '/admin/logs?arg=1');
+  ok(r.status === 200 && JSON.parse(r.text).usage.input_tokens === 120
+    && unknownCache.text.includes('input=120 tok output=40 tok') && unknownCache.text.includes('cache unreported  est. $0.00064'),
+    'JSON replies keep their actual counts and estimate full input price when the cache breakdown is absent', unknownCache.text);
+  state.mode = { singleReply: true };
+  r = await post(base, '/v1/messages', msg({ stream: false, model: 'gpt-test-full-rate' }));
+  const fullRate = JSON.parse((await get(base, '/api/state')).text).cost.find((row) => row.model === 'gpt-test-full-rate');
+  ok(r.status === 200 && fullRate?.cached === 100 && Math.abs(fullRate.usd - 0.00128) < 1e-10,
+    'reported cached tokens use the full input rate when a cache price is unavailable');
+
+  console.log('4a. Claude Code compaction');
+  const retiredDetail = 'Fixture detail to remove after compaction.';
+  const summaryText = '<summary>The project is Oak.</summary>';
+  state.mode = { noTool: true, replyText: summaryText };
+  r = await post(base, '/v1/messages', msg({ tools: [], stream: false, messages: [
+    { role: 'user', content: retiredDetail },
+    { role: 'assistant', content: 'Understood.' },
+    { role: 'user', content: 'Summarize the conversation.' },
+  ] }));
+  const summary = JSON.parse(r.text).content?.find((c) => c.type === 'text')?.text;
+  ok(r.status === 200 && summary === summaryText && !state.last.body.tools,
+    'compaction summary reaches Claude Code as text');
+  state.mode = { noTool: true };
+  await post(base, '/v1/messages', msg({ messages: [
+    { role: 'user', content: summary || '' },
+    { role: 'assistant', content: 'Ready.' },
+    { role: 'user', content: 'Continue with the project.' },
+  ] }));
+  const compactedInput = JSON.stringify(state.last.body.input);
+  ok(compactedInput.includes(summaryText) && !compactedInput.includes(retiredDetail),
+    'the next provider request uses the compacted conversation');
 
   console.log('4b. Claude Code native tools: calls are repaired');
   const NATIVE = [
@@ -138,6 +186,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   g = await get(base + 2, '/'); ok(g.status === 200 && JSON.parse(g.text).ok === true, 'plain GET / is still the JSON health answer (Claude Code health checks)');
   g = await get(base + 2, '/api/state'); const st = JSON.parse(g.text);
   ok(st.name === 'Claude Code Proxy' && st.totals.reqs > 0 && Array.isArray(st.log) && st.snippet.env.ANTHROPIC_BASE_URL.startsWith('http://127.0.0.1:'), '/api/state has status, counters, log and the settings snippet');
+  ok(st.cost.length > 0 && st.cost.every((row) => !row.priced), 'models without a rate are excluded from estimated spend');
   ok(!g.text.includes('sk-test'), 'no API key appears in /api/state');
   let pc = await postH(base + 2, '/api/command', { command: 'status' }); ok(pc.status === 403, 'command without the x-proxy-ui header is refused (other websites cannot drive it)');
   pc = await postH(base + 2, '/api/command', { command: 'status' }, { 'x-proxy-ui': '1' }); ok(pc.status === 200 && /claude-gpt-proxy/.test(pc.text), 'status command works from the page');
@@ -146,24 +195,47 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   console.log('7. claude-proxy command, model discovery and the model error');
   const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ccp-')), cliPort = base + 5, settingsPath = path.join(cliHome, 'claude-settings.json');
   const windows = process.platform === 'win32';
-  const cliInstall = path.join(cliHome, 'installed proxy');
-  fs.mkdirSync(cliInstall);
-  for (const f of ['cli.js', 'claude-proxy.cmd', 'claude-gpt-proxy.js', 'proxy-paths.js', 'behavior.md', 'ui.html', 'start-proxy.cmd', 'extra-models.txt']) fs.copyFileSync(path.join(__dirname, '..', f), path.join(cliInstall, f));
+  const cliProfile = path.join(cliHome, 'test profile');
+  const cliInstall = windows ? path.join(cliProfile, 'Programs', 'ClaudeGPTProxy') : path.join(cliHome, 'installed proxy');
   fs.writeFileSync(settingsPath, JSON.stringify({ permissions: { allow: ['Bash(echo hi)'] }, model: 'gpt-old', env: { ANTHROPIC_BASE_URL: 'https://old.example', MY_VAR: '1' }, theme: 'light' }));
   const providerUrl = 'http://127.0.0.1:' + mport;
-  const configDir = windows ? path.join(cliHome, 'ClaudeGPTProxy') : cliInstall;
+  const configDir = windows ? path.join(cliProfile, 'ClaudeGPTProxy') : cliInstall;
   const configPath = path.join(configDir, 'proxy.config.json');
   const legacyPath = path.join(cliInstall, 'proxy.config.json');
   const legacy = JSON.stringify({ model: 'gpt-test', contextWindow: 65536 });
-  if (windows) fs.writeFileSync(legacyPath, legacy);
-  const cenv = { ...process.env, LOCALAPPDATA: cliHome, CCP_PORT: String(cliPort), CCP_SETTINGS_PATH: settingsPath, PROXY_SYNC_SETTINGS: '0', HOME: cliHome, USERPROFILE: cliHome, UPSTREAM_BASE_URL: providerUrl, UPSTREAM_API_KEY: 'test-previous-token', UPSTREAM_MODEL: 'gpt-test' };
+  const cenv = { ...process.env, LOCALAPPDATA: cliProfile, CCP_PORT: String(cliPort), CCP_SETTINGS_PATH: settingsPath, PROXY_SYNC_SETTINGS: '0', HOME: cliHome, USERPROFILE: cliHome, UPSTREAM_BASE_URL: providerUrl, UPSTREAM_API_KEY: 'test-previous-token', UPSTREAM_MODEL: 'gpt-test' };
   delete cenv.CCP_HOME;
   delete cenv.PROXY_CONFIG;
   const pathKey = Object.keys(cenv).find((key) => key.toLowerCase() === 'path') || 'Path';
-  if (windows) cenv[pathKey] = cliInstall + path.delimiter + (cenv[pathKey] || '');
-  const runCli = (args, input) => new Promise((resolve, reject) => {
+  const pathLog = path.join(cliHome, 'test-user-path.txt');
+  if (windows) {
+    // Capture the registry write request in the fake profile.
+    const pathMock = path.join(cliHome, 'mock-user-path.js');
+    fs.writeFileSync(pathMock, `
+const cp = require('child_process');
+const spawnSync = cp.spawnSync;
+cp.spawnSync = (file, args, options) => {
+  if (file !== 'powershell.exe' || !options.env?.CCP_REGISTER_PATH) return spawnSync(file, args, options);
+  require('fs').writeFileSync(process.env.CCP_TEST_PATH_LOG, options.env.CCP_REGISTER_PATH + options.env.CCP_INSTALL_DIR);
+  return { status: 0 };
+};`);
+    // NODE_OPTIONS treats backslashes in quoted values as escapes.
+    cenv.NODE_OPTIONS = `--require "${pathMock.split(path.sep).join('/')}"`;
+    cenv.CCP_TEST_PATH_LOG = pathLog;
+    const installed = spawnSync(process.execPath, [path.join(__dirname, '..', 'cli.js'), 'install'], {
+      cwd: cliHome, env: { ...cenv, PROXY_CONFIG: configPath }, encoding: 'utf8',
+    });
+    ok(installed.status === 0 && fs.existsSync(pathLog) && fs.readFileSync(pathLog, 'utf8') === '1' + cliInstall
+      && fs.existsSync(path.join(cliInstall, 'claude-proxy.cmd')), 'Windows install copies the CLI and registers it on user PATH', installed.stderr);
+    fs.writeFileSync(legacyPath, legacy);
+    cenv[pathKey] = cliInstall + path.delimiter + (cenv[pathKey] || '');
+  } else {
+    fs.mkdirSync(cliInstall);
+    for (const f of ['cli.js', 'claude-proxy.cmd', 'claude-gpt-proxy.js', 'proxy-paths.js', 'behavior.md', 'ui.html', 'start-proxy.cmd', 'extra-models.txt']) fs.copyFileSync(path.join(__dirname, '..', f), path.join(cliInstall, f));
+  }
+  const runCli = (args, input, launcher = 'claude-proxy.cmd') => new Promise((resolve, reject) => {
     const exe = windows ? process.env.ComSpec || 'cmd.exe' : process.execPath;
-    const command = windows ? ['/d', '/c', 'claude-proxy.cmd', ...args] : [path.join(cliInstall, 'cli.js'), ...args];
+    const command = windows ? ['/d', '/c', launcher, ...args] : [path.join(cliInstall, 'cli.js'), ...args];
     const ch = spawn(exe, command, { cwd: cliHome, env: cenv, windowsHide: true });
     let out = '';
     ch.stdout.on('data', (x) => (out += x)); ch.stderr.on('data', (x) => (out += x));
@@ -205,7 +277,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   c = await cli('models'); ok(c.code === 1 && /HTTP 401/.test(c.out), 'models reports 401 while the running proxy still has its previous token');
   await cli('set', 'token', 'sk-test-123456');
   c = await cli('models'); ok(/deepseek-test/.test(c.out) && /gpt-6\.1-sol/.test(c.out), 'models lists what the provider has');
-  c = await cli('model', 'nothing-like-it'); ok(c.code !== 0 && /not in your provider/.test(c.out), 'model <unknown> is refused with the real list');
+  c = await cli('model', 'nothing-like-it'); ok(c.code === 1 && /not in your provider/.test(c.out), 'model <unknown> exits with status 1 and the real list');
   c = await cli('model', 'deepseek-test'); const st2 = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
   ok(JSON.parse(fs.readFileSync(configPath, 'utf8')).model === 'deepseek-test' && st2.model === 'deepseek-test' && st2.modelSettings['deepseek-test'] && !st2.modelSettings['gpt-test'], 'model <name> updates proxy.config.json and Claude Code settings together');
   await wait(300); const hl2 = await get(cliPort, '/health'); ok(JSON.parse(hl2.text).model === 'deepseek-test', 'the running proxy reloaded the new model');
@@ -214,6 +286,19 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const em = JSON.parse(r.text);
   ok(r.status === 400 && /gpt-nope/.test(em.error.message) && /gpt-test|gpt-6\.1-sol/.test(em.error.message) && /claude-proxy model/.test(em.error.message), 'provider "model does not exist" becomes a readable 400 with the list and the fix', r.status + ' ' + r.text.slice(0, 300));
   c = await cli('stop'); await wait(500); ok(/stopped/i.test(c.out) && !(await get(cliPort, '/health').catch(() => null)), 'claude-proxy stop stops it');
+  if (windows) {
+    const behaviorPath = path.join(cliInstall, 'behavior.md');
+    const savedConfig = fs.readFileSync(configPath, 'utf8');
+    const savedSettings = fs.readFileSync(settingsPath, 'utf8');
+    fs.writeFileSync(behaviorPath, 'Fixture behavior override\n');
+    c = await runCli(['uninstall'], undefined, 'cproxy.cmd');
+    ok(c.code === 0 && /Uninstalled/.test(c.out) && !/batch file cannot be found/i.test(c.out)
+      && fs.readFileSync(pathLog, 'utf8') === '0' + cliInstall
+      && ['claude-proxy.cmd', 'cproxy.cmd', 'cli.js', 'claude-gpt-proxy.js'].every((name) => !fs.existsSync(path.join(cliInstall, name))),
+    'Windows uninstall removes the installed CLI, server and user PATH entry', c.out.slice(0, 300));
+    ok(fs.readFileSync(configPath, 'utf8') === savedConfig && fs.readFileSync(settingsPath, 'utf8') === savedSettings
+      && fs.readFileSync(behaviorPath, 'utf8') === 'Fixture behavior override\n', 'uninstall preserves provider settings and custom behavior');
+  }
   try { fs.rmSync(cliHome, { recursive: true, force: true }); } catch (_) { /* ignore */ }
   C.p.kill(); mock.close();
   console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

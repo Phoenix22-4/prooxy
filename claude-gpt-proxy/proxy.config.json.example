@@ -18,28 +18,28 @@
     "haiku": {
       "effort": "low",
       "summary": "concise",
-      "thinkChars": 600,
-      "thinkStyle": "bullets",
+      "thinkChars": 0,
+      "thinkStyle": "full",
       "verbosity": "low"
     },
     "sonnet": {
       "effort": "",
       "summary": "effort",
-      "thinkChars": 2000,
-      "thinkStyle": "notes",
+      "thinkChars": 0,
+      "thinkStyle": "full",
       "verbosity": "medium"
     },
     "opus": {
       "effort": "client",
       "summary": "effort",
-      "thinkChars": 5000,
+      "thinkChars": 0,
       "thinkStyle": "full",
       "verbosity": "high"
     },
     "fable": {
       "effort": "high",
       "summary": "detailed",
-      "thinkChars": 9000,
+      "thinkChars": 0,
       "thinkStyle": "full",
       "verbosity": "high"
     }
@@ -60,23 +60,12 @@
   "cacheRetention": "",
   "prices": {
     "gpt-6.2-sol": {
-      "in": 2,
-      "out": 10,
-      "cache": 0.1
-    },
-    "gpt-6.1-sol": {
-      "in": 2,
-      "out": 10,
-      "cache": 0.1
-    },
-    "gpt-6-astra": {
-      "in": 8,
-      "out": 40,
-      "cache": 0.2
+      "in": 4,
+      "out": 20
     }
   },
   "thinkLive": true,
-  "thinkLiveMinChars": 300,
+  "thinkLiveMinChars": 0,
   "echoReasoning": true,
   "chatReasoningEcho": "auto",
   "chatEffortWithTools": "auto",

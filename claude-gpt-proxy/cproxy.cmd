@@ -1,2 +1,2 @@
 @echo off
-node "%~dp0cli.js" %*
+"%~dp0claude-proxy.cmd" %*

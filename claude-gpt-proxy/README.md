@@ -4,25 +4,13 @@ Requires Node.js 18 or newer. Install Claude Code to use the proxy from the `cla
 
 ## Install and start from PowerShell
 
-Run this command from any folder.
+Paste this command into PowerShell from any folder to download, install, and start the proxy.
 
 ```powershell
-& {
-    $ErrorActionPreference = 'Stop'
-    $proxyDownload = Join-Path ([IO.Path]::GetTempPath()) ('ClaudeGPTProxy-' + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $proxyDownload | Out-Null
-    $proxyArchive = Join-Path $proxyDownload 'prooxy.zip'
-    Invoke-WebRequest -UseBasicParsing 'https://github.com/Phoenix22-4/prooxy/archive/refs/heads/main.zip' -OutFile $proxyArchive
-    Expand-Archive -LiteralPath $proxyArchive -DestinationPath $proxyDownload
-    & (Join-Path $proxyDownload 'prooxy-main\claude-gpt-proxy\install-commands.cmd') --no-pause
-    if ($LASTEXITCODE -ne 0) { throw 'Claude GPT Proxy installation failed.' }
-    $proxyInstall = Join-Path $env:LOCALAPPDATA 'Programs\ClaudeGPTProxy'
-    $env:Path = "$proxyInstall;$env:Path"
-    & (Join-Path $proxyInstall 'claude-proxy.cmd') start
-}
+& ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/Phoenix22-4/prooxy/main/claude-gpt-proxy/install.ps1')))
 ```
 
-The installer puts the program in `%LOCALAPPDATA%\Programs\ClaudeGPTProxy` and adds it to your user PATH. The proxy saves its configuration and logs in `%LOCALAPPDATA%\ClaudeGPTProxy`.
+The installer puts the program in `%LOCALAPPDATA%\Programs\ClaudeGPTProxy` and registers `claude-proxy` on your user PATH. The command works from any folder in the current PowerShell session and in new PowerShell or Command Prompt windows. Run the same install command to upgrade.
 
 On first start, enter your provider base URL, API key, and model ID. The key is visible as you enter it. The command saves the provider details and configures Claude Code to use the local proxy. Run `claude` in your project folder once the proxy is running.
 
@@ -37,5 +25,33 @@ Press Enter at each prompt to reuse the saved values. Matching config and Claude
 Use `claude-proxy status` to check the server, `claude-proxy stop` to stop it, or `claude-proxy help` for more commands. Use `claude-proxy start --no-prompt --background` for a previously configured unattended launch.
 
 If model discovery returns HTTP 401, the provider rejected the credential for its model-list endpoint. Enter an active API key issued for your provider base URL. You can enter the exact model ID from the provider dashboard if it does not supply a list.
+
+## View reasoning in Claude Code
+
+Press **Ctrl+O** in Claude Code to open verbose mode and see the reasoning your provider sends. The proxy requests a reasoning summary on normal Responses API calls and streams the full visible reasoning as it arrives. The text available here depends on the model and provider.
+
+If you use an older config with custom thinking options, set `thinkLive` to `true`, `thinkLiveMinChars` to `0`, and your tier's `thinkStyle` and `thinkChars` to `"full"` and `0` for live display without shortening.
+
+## Compaction in Claude Code
+
+Run `/compact` in Claude Code to summarize the conversation and continue in the same session. Claude Code also compacts automatically as it approaches its configured context limit. Use `/context` to see the token count Claude Code uses.
+
+## Token usage and spend
+
+The local dashboard and completed request logs use the provider's reported token counts. Input includes cached tokens. A `~` marks an estimate while the request is running or when the provider omits usage. Exact reported counts are also recorded in `logs/usage.csv`.
+
+The default AgentRouter estimate for `gpt-6.2-sol` uses its public default-group rates of $4 per million input tokens and $20 per million output tokens. [Model pricing](https://agentrouter.org/api/pricing) · [Credit conversion](https://agentrouter.org/api/status)
+
+Use `prices` in `proxy.config.json` to set a model's rates for your account. Set `in` and `out` in USD per million tokens and `cache` to the fraction of the input rate charged for a cached token. The estimate uses the full input rate when cache pricing or usage is unavailable. Your provider account shows the actual credits charged.
+
+## Uninstall
+
+```powershell
+claude-proxy uninstall
+```
+
+Run this from any folder. It stops the proxy and removes the program files and the user PATH entry. The provider config and logs remain in `%LOCALAPPDATA%\ClaudeGPTProxy` for reinstall. Editable `behavior.md` and `extra-models.txt` files remain in the installation folder.
+
+To return Claude Code to its previous provider, restore the backup from before setup to `%USERPROFILE%\.claude\settings.json`. The proxy names its backups `settings.json.backup-*` in that folder. If the proxy created the settings file, remove its localhost provider and model overrides.
 
 Run `node tests/run-tests.js` from the extracted source to test with a local fake provider.

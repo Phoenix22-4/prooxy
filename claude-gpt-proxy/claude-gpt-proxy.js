@@ -113,12 +113,12 @@ function loadConfig() {
   // your Windows variables (ANTHROPIC_AUTH_TOKEN / ANTHROPIC_MODEL) stay the main key and model; extra-keys.txt and extra-models.txt only ADD backups
   c.apiKeys = Array.from(new Set([c.apiKey, ...csv(pick('apiKeys', 'UPSTREAM_API_KEYS')), ...lines('extra-keys.txt')]));
   c.fallbackModels = Array.from(new Set([...csv(pick('fallbackModels', 'PROXY_FALLBACK_MODELS')), ...lines('extra-models.txt')])).filter((m) => m !== c.model);
-  const TD = { haiku: { effort: 'low', summary: 'concise', thinkChars: 600, thinkStyle: 'bullets', verbosity: 'low' }, sonnet: { effort: '', summary: 'effort', thinkChars: 2000, thinkStyle: 'notes', verbosity: 'medium' }, opus: { effort: 'client', summary: 'effort', thinkChars: 5000, thinkStyle: 'full', verbosity: 'high' }, fable: { effort: 'high', summary: 'detailed', thinkChars: 9000, thinkStyle: 'full', verbosity: 'high' } };
+  const TD = { haiku: { effort: 'low', summary: 'concise', verbosity: 'low' }, sonnet: { effort: '', summary: 'effort', verbosity: 'medium' }, opus: { effort: 'client', summary: 'effort', verbosity: 'high' }, fable: { effort: 'high', summary: 'detailed', verbosity: 'high' } };
   c.tiers = {};   // per Claude tier: optional model override + working profile (effort, thinking-note mode / length / style, answer verbosity)
   for (const t of ['fable', 'opus', 'sonnet', 'haiku']) {
     const o = (f.tiers && f.tiers[t]) || {}, d = TD[t], T = t.toUpperCase();
     const pk = (k, def) => { const v = o[k] !== undefined && o[k] !== '' ? o[k] : env('PROXY_' + k.toUpperCase() + '_' + T); return v !== undefined && v !== '' ? v : def; };
-    c.tiers[t] = { model: String(o.model || env('PROXY_MODEL_' + T) || ''), effort: String(pk('effort', d.effort)).toLowerCase(), summary: String(pk('summary', d.summary)).toLowerCase(), thinkChars: Number(pk('thinkChars', d.thinkChars)) || 0, thinkStyle: String(pk('thinkStyle', d.thinkStyle)).toLowerCase(), verbosity: String(pk('verbosity', d.verbosity)).toLowerCase() };
+    c.tiers[t] = { model: String(o.model || env('PROXY_MODEL_' + T) || ''), effort: String(pk('effort', d.effort)).toLowerCase(), summary: String(pk('summary', d.summary)).toLowerCase(), thinkChars: num(pk('thinkChars', 0), 0), thinkStyle: String(pk('thinkStyle', 'full')).toLowerCase(), verbosity: String(pk('verbosity', d.verbosity)).toLowerCase() };
   }
   c.verbosity = String(pick('verbosity', 'PROXY_VERBOSITY') || 'auto').toLowerCase();   // auto = each tier's own verbosity
   const al = f.aliases || {};   // sol = your main model (ANTHROPIC_MODEL), astra = the stronger model for the opus / fable slots
@@ -127,8 +127,17 @@ function loadConfig() {
   // rev 4: prompt caching + cost tracking. promptCacheKey keeps every chat on the provider's same cache; prices are USD per 1M tokens, cache = share of the input price paid for a cached token
   c.cacheKey = !/^(0|false|no|off)$/i.test(String(f.promptCacheKey !== undefined ? f.promptCacheKey : (env('PROXY_PROMPT_CACHE_KEY') || 'on')));
   c.cacheRetention = String(f.cacheRetention || env('PROXY_CACHE_RETENTION') || '');
-  c.prices = { [c.aliases.sol]: { in: 2, out: 10, cache: 0.1 }, [c.aliases.astra]: { in: 8, out: 40, cache: 0.2 } };   // agentrouter.org price list: sol ratio 1, astra ratio 4, completion x5
-  for (const [k, v] of Object.entries(f.prices || {})) if (v && typeof v === 'object') c.prices[k] = { in: Number(v.in) || 0, out: Number(v.out) || 0, cache: v.cache === undefined ? 0.1 : Number(v.cache) };
+  c.prices = Object.create(null);
+  // AgentRouter's public default group uses 500,000 quota per USD, 2 per input token, and 5x for output.
+  if (new URL(c.baseUrl).hostname === 'agentrouter.org') {
+    c.prices['gpt-6.2-sol'] = { in: 4, out: 20, cache: 1 };
+  }
+  const rate = (v) => typeof v === 'number' || (typeof v === 'string' && v.trim()) ? Number(v) : NaN;
+  for (const [model, v] of Object.entries(f.prices || {})) {
+    if (!v || typeof v !== 'object') continue;
+    const input = rate(v.in), output = rate(v.out), cache = v.cache === undefined ? c.prices[model]?.cache ?? 1 : rate(v.cache);
+    if ([input, output, cache].every((n) => Number.isFinite(n) && n >= 0)) c.prices[model] = { in: input, out: output, cache };
+  }
   c.maxConcurrency = Math.max(c.concurrency, num(pick('maxConcurrency', 'PROXY_MAX_CONCURRENCY'), 0) || c.concurrency * 2);   // hard cap: every chat may always run one request, up to this many in total
   c.syncSettings = f.syncSettings !== false && env('PROXY_SYNC_SETTINGS') !== '0';
   c.settingsPath = String(f.settingsPath || env('PROXY_SETTINGS_PATH') || '');
@@ -137,8 +146,8 @@ function loadConfig() {
   // v5.0 switches (all optional)
   const flag = (v, d) => (v === undefined || v === null || v === '' ? d : !/^(0|false|no|off)$/i.test(String(v)));
   const tri = (v) => { const x = String(v === undefined || v === null || v === '' ? 'auto' : v).toLowerCase(); return /^(0|false|no|off)$/.test(x) ? 'off' : /^(1|true|yes|on)$/.test(x) ? 'on' : 'auto'; };
-  c.thinkLive = flag(f.thinkLive !== undefined ? f.thinkLive : env('PROXY_THINK_LIVE'), true);                      // show long thinking while it is written
-  c.thinkLiveMin = num(f.thinkLiveMinChars !== undefined ? f.thinkLiveMinChars : env('PROXY_THINK_LIVE_MIN'), 300);   // shorter thoughts are kept back (so a failed request can still be retried quietly)
+  c.thinkLive = flag(f.thinkLive !== undefined ? f.thinkLive : env('PROXY_THINK_LIVE'), true);
+  c.thinkLiveMin = num(f.thinkLiveMinChars !== undefined ? f.thinkLiveMinChars : env('PROXY_THINK_LIVE_MIN'), 0);
   c.echoReasoning = flag(f.echoReasoning !== undefined ? f.echoReasoning : env('PROXY_ECHO_REASONING'), true) ? 'on' : 'off';   // Responses API: give GPT its own reasoning back after a tool call
   c.chatReasoningEcho = tri(f.chatReasoningEcho !== undefined ? f.chatReasoningEcho : env('PROXY_CHAT_REASONING_ECHO'));   // Chat Completions: send reasoning_content back (auto = for non-OpenAI model names)
   c.chatEffortWithTools = tri(f.chatEffortWithTools !== undefined ? f.chatEffortWithTools : env('PROXY_CHAT_EFFORT_TOOLS'));
@@ -584,7 +593,8 @@ function resolveTarget(requested, light, sess) {
 }
 function pickSummary(built, effort) {   // how detailed the reasoning summary (the thinking block) should be; the provider may refuse a mode, then we step down
   if (cfg.summary) return cfg.summary;
-  if (built.light || !(cfg.thinking === 'on' || (cfg.thinking === 'auto' && built.wantsThinking))) return '';
+  // Claude Code can omit the thinking field for a custom model ID.
+  if (built.light || !(cfg.thinking === 'on' || (cfg.thinking === 'auto' && !built.thinkingDisabled))) return '';
   let m = (built.profile && built.profile.summary) || 'effort';
   if (m === 'off') return '';
   if (m === 'effort') m = effort === 'low' ? 'concise' : effort === 'high' ? 'detailed' : 'auto';
@@ -592,7 +602,9 @@ function pickSummary(built, effort) {   // how detailed the reasoning summary (t
   return S.badSummary.has(m) ? '' : m;
 }
 function shapeThinking(text, max, style) {   // only compresses / tidies what the provider's summary says - never adds content
-  let t = String(text || '').replace(/\r/g, '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  const source = String(text || '');
+  if (style === 'full') return max && source.length > max ? source.slice(0, max) + ' …' : source;
+  let t = source.replace(/\r/g, '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   if (!t) return '';
   t = t.replace(/^\*\*([^*\n]{2,90})\*\*[ \t]*$/gm, '$1:');
   const isHead = (p) => !p.includes('\n') && p.length <= 92 && /:$/.test(p), items = [];
@@ -727,21 +739,17 @@ function buildRequest(body, sess) {
     resp.instructions = (resp.instructions ? resp.instructions + '\n\n' : '') + bh;
     if (chat.messages[0] && chat.messages[0].role === 'system') chat.messages[0].content += '\n\n' + bh; else chat.messages.unshift({ role: 'system', content: bh });
   }
-  const wantsThinking = !!(body.thinking && body.thinking.type && body.thinking.type !== 'disabled');
+  const thinkingDisabled = body.thinking?.type === 'disabled';
   const h = (x) => crypto.createHash('md5').update(typeof x === 'string' ? x : JSON.stringify(x)).digest('hex').slice(0, 12);
   const pfx = { sys: h(resp.instructions || ''), tools: h(resp.tools || []), msgs: resp.input.map(h) };   // fingerprint of what the provider's cache sees, to explain a miss
   const sysAll = systemText(body), sysHead = h(sysAll.slice(0, 1500) + '|' + tools.length);   // main chat and subagents have different system prompts -> different cache keys
-  return { pfx, sessKey: sess ? sess.key : 'none', sysHead, chat, resp, rev, model, maxTokens: body.max_tokens || 0, light, clientEffort: clientEffort(body), wantsThinking, tierEffort: tcfg.effort || '', profile: { tier, ...tcfg }, why: tgt.why };
+  return { pfx, sessKey: sess ? sess.key : 'none', sysHead, chat, resp, rev, model, maxTokens: body.max_tokens || 0, light, clientEffort: clientEffort(body), thinkingDisabled, tierEffort: tcfg.effort || '', profile: { tier, ...tcfg }, why: tgt.why };
 }
 
 
 /* ================= rev 4: prompt cache key, cache-miss diagnosis, cost tracking ================= */
 function cacheKeyFor(built, model) {
   return 'cc-' + crypto.createHash('sha1').update(`${built.sessKey}|${model}|${built.sysHead}`).digest('hex').slice(0, 32);
-}
-function priceOf(model) {
-  const P = cfg.prices;
-  return P[model] || (/astra/i.test(model) && P[cfg.aliases.astra]) || (/sol/i.test(model) && P[cfg.aliases.sol]) || null;
 }
 function pfxDiff(prev, cur) {   // what changed between this request and the previous one of the same chat + model
   if (!prev) return { first: true };
@@ -752,18 +760,20 @@ function pfxDiff(prev, cur) {   // what changed between this request and the pre
   return { same: true };
 }
 const COST = new Map(), RECENT = [];
-const money = (x) => (x == null ? '-' : '$' + (x >= 1 ? x.toFixed(2) : x.toFixed(3)));
+const usdFormat = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 });
+const money = (x) => (x == null ? '-' : usdFormat.format(x));
 function account(st, built, sess, u) {   // called after the reply was delivered; must never throw into the request
   try {
-    if (!u || !(u.in > 0)) return;
-    const model = st.model, cached = Math.min(u.cached || 0, u.in), out = u.out || 0, pr = priceOf(model), now = Date.now();
+    if (u?.in == null || u?.out == null) return;
+    // A provider that omits cache usage leaves only the full input rate for the estimate.
+    const model = st.model, cached = u.cached ?? 0, out = u.out, pr = cfg.prices[model], now = Date.now();
     const usd = pr ? ((u.in - cached) * pr.in + cached * pr.in * pr.cache + out * pr.out) / 1e6 : null;
     const nocache = pr ? (u.in * pr.in + out * pr.out) / 1e6 : null;
     const key = cacheKeyFor(built, model); sess.pfx = sess.pfx || {};
     const prev = sess.pfx[key], d = pfxDiff(prev && prev.info, built.pfx), age = prev ? Math.round((now - prev.at) / 1000) : 0;
     let verdict = '', waste = 0, miss = false;
     const expected = prev && d.same ? Math.min(prev.in, u.in) : 0;
-    if (prev && age < 540 && u.in > 4000) {
+    if (u.cached != null && prev && age < 540 && u.in > 4000) {
       if (d.same && expected > 2000 && cached < expected * 0.5) {
         miss = true; waste = pr ? (expected - cached) * pr.in * (1 - pr.cache) / 1e6 : 0;
         verdict = `CACHE MISS: ~${fmtK(expected)} tokens that were sent ${age}s ago were billed at full price${pr ? ` (extra ~${money(waste)})` : ''}. Our request was identical to the previous one, so the provider did not reuse its cache (its routing or cache expiry)`;
@@ -771,31 +781,35 @@ function account(st, built, sess, u) {   // called after the reply was delivered
         waste = pr ? (u.in - cached) * pr.in * (1 - pr.cache) / 1e6 : 0;
         verdict = `CACHE RESET: ${d.why}; this request paid for ~${fmtK(u.in - cached)} tokens again${pr ? ` (~${money(waste)})` : ''}`;
       }
-    } else if (prev && age >= 540 && u.in > 4000 && cached < u.in * 0.5) verdict = `cold cache: the previous request of this chat was ${Math.round(age / 60)} min ago`;
+    } else if (u.cached != null && prev && age >= 540 && u.in > 4000 && cached < u.in * 0.5) verdict = `cold cache: the previous request of this chat was ${Math.round(age / 60)} min ago`;
     sess.pfx[key] = { info: built.pfx, in: u.in, at: now };
-    sess.cacheNote = verdict || (u.in > 4000 ? `cache ${Math.round(cached * 100 / u.in)}% on ${model}` : sess.cacheNote || '');
-    let c = COST.get(model); if (!c) { c = { reqs: 0, in: 0, cached: 0, out: 0, usd: 0, nocache: 0, misses: 0, resets: 0, waste: 0, priced: false }; COST.set(model, c); }
-    c.reqs++; c.in += u.in; c.cached += cached; c.out += out; if (usd != null) { c.usd += usd; c.nocache += nocache; c.priced = true; }
+    const cacheText = u.cached == null ? 'cache unreported' : `cache ${u.in > 0 ? Math.round(cached * 100 / u.in) : 0}%`;
+    sess.cacheNote = verdict || (u.in > 4000 ? `${cacheText} on ${model}` : sess.cacheNote || '');
+    let c = COST.get(model); if (!c) { c = { reqs: 0, in: 0, cached: 0, cacheUnreported: 0, out: 0, usd: 0, nocache: 0, misses: 0, resets: 0, waste: 0, priced: false }; COST.set(model, c); }
+    c.reqs++; c.in += u.in; c.cached += cached; c.out += out;
+    if (u.cached == null) c.cacheUnreported++;
+    if (usd != null) { c.usd += usd; c.nocache += nocache; c.priced = true; }
     if (miss) c.misses++; else if (verdict.startsWith('CACHE RESET')) c.resets++; c.waste += waste;
     sess.usd = (sess.usd || 0) + (usd || 0);
-    st.cacheTxt = `cache ${u.in > 0 ? Math.round(cached * 100 / u.in) : 0}%${usd != null ? '  ' + money(usd) : ''}`;
+    st.cacheTxt = cacheText + (usd != null ? '  est. ' + money(usd) : '');
     if (verdict && /^(CACHE MISS|CACHE RESET)/.test(verdict)) warn(`#${st.id} chat ${sess.n} ${model}: ${verdict}`);
-    RECENT.push({ t: stamp(), chat: sess.n, model, in: u.in, cached, out, usd, miss }); if (RECENT.length > 40) RECENT.shift();
+    RECENT.push({ t: stamp(), chat: sess.n, model, in: u.in, cached: u.cached, out, usd, miss }); if (RECENT.length > 40) RECENT.shift();
     const csv = path.join(LOGDIR, 'usage.csv');
     try { if (!fs.existsSync(csv)) fileAppend('usage.csv', 'time,request,chat,model,prompt_tokens,cached_tokens,output_tokens,est_usd,note'); } catch (_) { /* ignore */ }
-    fileAppend('usage.csv', [new Date().toISOString(), '#' + st.id, sess.n, model, u.in, cached, out, usd == null ? '' : usd.toFixed(6), '"' + verdict.replace(/"/g, "'").slice(0, 90) + '"'].join(','));
+    fileAppend('usage.csv', [new Date().toISOString(), '#' + st.id, sess.n, model, u.in, u.cached ?? '', out, usd == null ? '' : usd.toFixed(6), '"' + verdict.replace(/"/g, "'").slice(0, 90) + '"'].join(','));
   } catch (e) { warn('cost tracking skipped: ' + e.message); }
 }
 function costText(reset) {
   if (reset) { COST.clear(); RECENT.length = 0; for (const x of SESS.values()) x.usd = 0; return 'Cost counters cleared.'; }
   if (!COST.size) return 'No finished requests with token usage yet.';
-  const rows = [...COST.entries()].map(([m, c]) => `${m.padEnd(15)} ${String(c.reqs).padStart(5)}  ${fmtK(c.in).padStart(7)}  ${(c.in ? Math.round(c.cached * 100 / c.in) + '%' : '-').padStart(6)}  ${fmtK(c.out).padStart(6)}  ${(c.priced ? money(c.usd) : 'no price').padStart(8)}  ${(c.priced ? money(c.nocache) : '-').padStart(10)}  ${String(c.misses).padStart(4)}/${String(c.resets).padEnd(3)} ${c.priced ? money(c.waste) : '-'}`);
+  const rows = [...COST.entries()].map(([m, c]) => `${m.padEnd(15)} ${String(c.reqs).padStart(5)}  ${String(c.in).padStart(7)}  ${(c.in && !c.cacheUnreported ? Math.round(c.cached * 100 / c.in) + '%' : '-').padStart(6)}  ${String(c.out).padStart(6)}  ${(c.priced ? money(c.usd) : 'no price').padStart(8)}  ${(c.priced ? money(c.nocache) : '-').padStart(10)}  ${String(c.misses).padStart(4)}/${String(c.resets).padEnd(3)} ${c.priced ? money(c.waste) : '-'}`);
   const chats = [...SESS.values()].filter((x) => x.usd).sort((a, b) => a.n - b.n).map((x) => `  chat #${x.n} ${(x.model || '-').padEnd(14)} ${money(x.usd).padStart(8)}${x.cwd ? '  ' + x.cwd : ''}${x.cacheNote ? '  | ' + x.cacheNote.slice(0, 80) : ''}`);
-  const rec = RECENT.slice(-8).map((r) => `  ${r.t} chat ${r.chat} ${r.model.padEnd(14)} prompt ${fmtK(r.in).padStart(5)}  cached ${(r.in ? Math.round(r.cached * 100 / r.in) : 0) + '%'}`.padEnd(66) + ` out ${String(r.out).padStart(5)}  ${money(r.usd)}${r.miss ? '  <- MISS' : ''}`);
-  return ['Estimated spend since the proxy started (tokens x the prices in proxy.config.json; the provider\'s own usage page is the final word)',
-    'model           reqs   prompt   cache    out     spent  without-cache  miss/reset  extra-paid',
+  const rec = RECENT.slice(-8).map((r) => `  ${r.t} chat ${r.chat} ${r.model.padEnd(14)} input ${r.in}  cached ${r.cached ?? 'unreported'}`.padEnd(66) + ` out ${String(r.out).padStart(5)}  ${money(r.usd)}${r.miss ? '  <- MISS' : ''}`);
+  return ['Estimated spend for tracked requests in USD. Missing cache rates or usage use the full input rate.',
+    'Your provider account shows billed credits.',
+    'model           reqs    input   cache    out  est. USD  without-cache  miss/reset  extra-paid',
     ...rows, 'Per chat:', ...(chats.length ? chats : ['  -']), 'Latest requests:', ...rec,
-    'Files: logs\\usage.csv (every request).   cost reset = start counting again.'].join('\n');
+    'logs\\usage.csv records requests with reported input and output. Run cost reset to reset these totals.'].join('\n');
 }
 function cacheText() {
   const lines = [`prompt cache key : ${cfg.cacheKey ? (S.noCacheKey ? 'ON in settings, but the provider rejected it - not sent' : 'on (sent with every real request)') : 'off'}   retention: ${cfg.cacheRetention || 'provider default'}${S.noCacheRetention ? ' (rejected by the provider)' : ''}`];
@@ -990,13 +1004,29 @@ const sse = (res, event, data) => {
 };
 const CHAT_STOP = { stop: 'end_turn', length: 'max_tokens', tool_calls: 'tool_use', function_call: 'tool_use', content_filter: 'refusal' };
 
+function providerUsage(raw, mode) {
+  if (!raw) return null;
+  const count = (n) => Number.isSafeInteger(n) && n >= 0 ? n : null;
+  const responses = mode === 'responses';
+  const input = count(responses ? raw.input_tokens : raw.prompt_tokens);
+  const output = count(responses ? raw.output_tokens : raw.completion_tokens);
+  const cached = count(responses ? raw.input_tokens_details?.cached_tokens : raw.prompt_tokens_details?.cached_tokens);
+  return { in: input, out: output, cached: input != null && cached != null && cached <= input ? cached : null };
+}
+
+function anthropicUsage(usage) {
+  // OpenAI-compatible input totals include cached tokens. Claude Code sums the two Anthropic fields.
+  const cached = usage?.cached ?? 0;
+  return { input_tokens: (usage?.in ?? 0) - cached, cache_read_input_tokens: cached, cache_creation_input_tokens: 0, output_tokens: usage?.out ?? 0 };
+}
+
 /* common emitter used by both stream converters */
 function emitter(res, model, rev, up) {
   res.__model = model;
   let idx = -1, textOpen = false, got = false, sealed = false, thinkOpen = false, sent = 0, cut = false, anyVisible = false;
   let think = '', rawThink = '', hold = '', stopHit = '', ended = false, itState = rev.inlineThink ? 'start' : 'off', itBuf = '';
   const rItems = [], calls = new Map(), stops = rev.stops || [], maxStop = stops.reduce((m, x) => Math.max(m, x.length), 0);
-  const live = rev.thinkStyle === 'full' && cfg.thinkLive;   // long, full-style thinking is shown while it is written; short notes are shaped at the end
+  const live = rev.thinkStyle === 'full' && cfg.thinkLive;
   const T = (type, data) => sse(res, type, data);
   const mkSig = () => (rItems.length ? encodeSig({ m: model, r: rItems }) : rev.echoChat && rawThink ? encodeSig({ m: model, c: rawThink }) : THINK_SIG);
   const openThink = () => { if (thinkOpen) return; idx++; thinkOpen = true; res.__emitted = true; res.__content = true; T('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'thinking', thinking: '', signature: '' } }); };
@@ -1088,7 +1118,7 @@ function emitter(res, model, rev, up) {
       }
       if (!anyVisible) { idx++; T('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'text', text: '' } }); T('content_block_stop', { type: 'content_block_stop', index: idx }); }
       const reason = stopHit ? 'stop_sequence' : sawTool ? 'tool_use' : stopReason;
-      T('message_delta', { type: 'message_delta', delta: { stop_reason: reason, stop_sequence: stopHit || null }, usage: ((u) => { const cr = (u && u.cached) || 0; return { input_tokens: Math.max(0, ((u && u.in) || 0) - cr), cache_read_input_tokens: cr, cache_creation_input_tokens: 0, output_tokens: (u && u.out) || 0 }; })(usage) });
+      T('message_delta', { type: 'message_delta', delta: { stop_reason: reason, stop_sequence: stopHit || null }, usage: anthropicUsage(usage) });
       T('message_stop', { type: 'message_stop' });
       res.end();
     },
@@ -1113,7 +1143,7 @@ async function streamChat(up, res, model, rev) {
   try {
     await eachSseData(up, (j) => {
       if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
-      if (j.usage) usage = { in: j.usage.prompt_tokens, out: j.usage.completion_tokens, cached: j.usage.prompt_tokens_details && j.usage.prompt_tokens_details.cached_tokens };
+      if (j.usage) usage = providerUsage(j.usage, 'chat');
       const ch = j.choices && j.choices[0]; if (!ch) return;
       const d = ch.delta || {};
       const rc = d.reasoning_content || d.reasoning; if (typeof rc === 'string') em.think(rc);
@@ -1153,7 +1183,7 @@ async function streamResponses(up, res, model, rev) {
           if (j.item && j.item.type === 'function_call') { const c = em.call(oi); c.id = j.item.call_id || j.item.id || c.id; c.name = j.item.name || c.name; if (j.item.arguments) c.args = j.item.arguments; }
           break;
         case 'response.completed': case 'response.incomplete':
-          if (j.response) { const u = j.response.usage; if (u) usage = { in: u.input_tokens, out: u.output_tokens, cached: u.input_tokens_details && u.input_tokens_details.cached_tokens }; status = j.response.status || (j.type === 'response.incomplete' ? 'incomplete' : 'completed'); finalOutput = j.response.output || null; incompleteReason = (j.response.incomplete_details && j.response.incomplete_details.reason) || ''; }
+          if (j.response) { if (j.response.usage) usage = providerUsage(j.response.usage, 'responses'); status = j.response.status || (j.type === 'response.incomplete' ? 'incomplete' : 'completed'); finalOutput = j.response.output || null; incompleteReason = (j.response.incomplete_details && j.response.incomplete_details.reason) || ''; }
           break;
         case 'response.failed': throw new Error((j.response && j.response.error && j.response.error.message) || 'Provider reported response.failed');
         case 'error': throw new Error(j.message || (j.error && j.error.message) || JSON.stringify(j));
@@ -1178,8 +1208,8 @@ function fromChat(j, model, rev) {
   if (typeof m.content === 'string' && m.content) content.push({ type: 'text', text: m.content });
   for (const tc of m.tool_calls || []) { const fn = tc.function || {}, fc = finalizeCall(fn.name, fn.arguments, rev, false, false); content.push({ type: 'tool_use', id: tc.id || genId('toolu_'), name: fc.name, input: fc.input }); }
   if (!content.some((c) => c.type === 'text' || c.type === 'tool_use')) content.push({ type: 'text', text: '' });
-  const u = j.usage || {}, cr = (u.prompt_tokens_details && u.prompt_tokens_details.cached_tokens) || 0;
-  return withUsage({ id: genId('msg_'), type: 'message', role: 'assistant', model, content, stop_reason: content.some((c) => c.type === 'tool_use') ? 'tool_use' : CHAT_STOP[ch.finish_reason] || 'end_turn', stop_sequence: null, usage: { input_tokens: Math.max(0, (u.prompt_tokens || 0) - cr), cache_read_input_tokens: cr, cache_creation_input_tokens: 0, output_tokens: u.completion_tokens || 0 } }, { in: u.prompt_tokens || 0, out: u.completion_tokens || 0, cached: cr });
+  const usage = providerUsage(j.usage, 'chat');
+  return withUsage({ id: genId('msg_'), type: 'message', role: 'assistant', model, content, stop_reason: content.some((c) => c.type === 'tool_use') ? 'tool_use' : CHAT_STOP[ch.finish_reason] || 'end_turn', stop_sequence: null, usage: anthropicUsage(usage) }, usage);
 }
 function fromResponses(j, model, rev) {
   const content = [];
@@ -1190,8 +1220,8 @@ function fromResponses(j, model, rev) {
   }
   if (!content.length && typeof j.output_text === 'string' && j.output_text) content.push({ type: 'text', text: j.output_text });
   if (!content.some((c) => c.type === 'text' || c.type === 'tool_use')) content.push({ type: 'text', text: '' });
-  const u = j.usage || {}, cr = (u.input_tokens_details && u.input_tokens_details.cached_tokens) || 0;
-  return withUsage({ id: genId('msg_'), type: 'message', role: 'assistant', model, content, stop_reason: content.some((c) => c.type === 'tool_use') ? 'tool_use' : j.status === 'incomplete' ? 'max_tokens' : 'end_turn', stop_sequence: null, usage: { input_tokens: Math.max(0, (u.input_tokens || 0) - cr), cache_read_input_tokens: cr, cache_creation_input_tokens: 0, output_tokens: u.output_tokens || 0 } }, { in: u.input_tokens || 0, out: u.output_tokens || 0, cached: cr });
+  const usage = providerUsage(j.usage, 'responses');
+  return withUsage({ id: genId('msg_'), type: 'message', role: 'assistant', model, content, stop_reason: content.some((c) => c.type === 'tool_use') ? 'tool_use' : j.status === 'incomplete' ? 'max_tokens' : 'end_turn', stop_sequence: null, usage: anthropicUsage(usage) }, usage);
 }
 
 function emitMessage(res, msg) {   // complete message -> SSE (provider answered without streaming)
@@ -1260,7 +1290,9 @@ function logResult(st) {
   if (st.note) extra.push(st.note);
   else if (out === 'ABORT') extra.push('Claude Code closed the request');
   const secs = ((Date.now() - st.t0) / 1000).toFixed(1) + 's';
-  logL(out, `${('#' + st.id).padEnd(4)} ${st.model}  msgs=${st.msgs} tools=${st.tools} ~${fmtK(st.est)} tok  ${secs.padStart(7)}${st.cacheTxt ? '  ' + st.cacheTxt : ''}${extra.length ? '  ' + extra.join(', ') : ''}`);
+  const input = st.usage?.in ?? `~${fmtK(st.est)}`;
+  const output = st.usage?.out == null ? '' : ` output=${st.usage.out} tok`;
+  logL(out, `${('#' + st.id).padEnd(4)} ${st.model}  msgs=${st.msgs} tools=${st.tools} input=${input} tok${output}  ${secs.padStart(7)}${st.cacheTxt ? '  ' + st.cacheTxt : ''}${extra.length ? '  ' + extra.join(', ') : ''}`);
 }
 
 const MODEL_ERR_RE = /model[^.]{0,60}(not found|does not exist|doesn't exist|unknown|invalid|unsupported|not supported|not available|unavailable|no access|not allowed)|(unknown|invalid|unsupported|no such|unrecognized)\s+model|no available (channel|provider)/i;
@@ -1337,6 +1369,8 @@ async function handleMessages(req, res) {
           used = msg.__usage || null;
           if (wantsStream) emitMessage(res, msg); else sendJson(res, 200, msg);
         }
+        st.model = r.model;
+        st.usage = used;
         st.outcome = 'OK'; S.ok++; noteSuccess(r.streaming);
         account(st, built, sess, used);
         return;
@@ -1389,7 +1423,7 @@ function tick() {
     if (cfg.progressSec > 0 && now >= s.nextBeat) due = true;
   }
   if (due) {
-    const items = [...REQ.values()].filter((s) => now - s.t0 >= 15000).map((s) => `#${s.id} ${fmtK(s.est)} ${Math.round((now - s.t0) / 1000)}s ${stateWord(s)}`);
+    const items = [...REQ.values()].filter((s) => now - s.t0 >= 15000).map((s) => `#${s.id} ~${fmtK(s.est)} tok ${Math.round((now - s.t0) / 1000)}s ${stateWord(s)}`);
     if (items.length) logL('WAIT', items.join(' | '));
     for (const s of REQ.values()) s.nextBeat = now + cfg.progressSec * 1000;
   }
@@ -1601,7 +1635,7 @@ function uiHtml() {
   try { const f = [path.join(__dirname, 'ui.html'), path.join(path.dirname(CONFIG_FILE), 'ui.html')].find((x) => fs.existsSync(x)), m = fs.statSync(f).mtimeMs; if (uiCache.t !== m) uiCache = { t: m, html: fs.readFileSync(f, 'utf8') }; return uiCache.html; } catch (_) { return '<!doctype html><title>Claude Code Proxy</title><body style="font-family:sans-serif;background:#111;color:#eee;padding:30px"><h1>Claude Code Proxy</h1><p>Running (v' + VERSION + '). ui.html was not found next to the proxy, so the dashboard page is missing. The proxy itself works.</p><p><a style="color:#7aa2ff" href="/api/state">/api/state</a></p>'; }
 }
 function uiState() {
-  const now = Date.now(), cost = [...COST.entries()].map(([model, c]) => ({ model, reqs: c.reqs, in: c.in, cached: c.cached, out: c.out, usd: c.usd, priced: c.priced, misses: c.misses }));
+  const now = Date.now(), cost = [...COST.entries()].map(([model, c]) => ({ model, reqs: c.reqs, in: c.in, cached: c.cached, cacheUnreported: c.cacheUnreported, out: c.out, usd: c.usd, priced: c.priced, misses: c.misses }));
   const base = `http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}`;
   return {
     name: 'Claude Code Proxy', version: VERSION, rev: REV, upMin: Math.round((now - S.started) / 60000), pauseSec: Math.max(0, Math.round((S.pauseUntil - now) / 1000)),

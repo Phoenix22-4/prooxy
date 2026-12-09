@@ -171,25 +171,44 @@ async function stop() {
 }
 
 /* ---- Windows installation ---- */
+const WINDOWS_EDITABLE_FILES = ['behavior.md', 'extra-models.txt'];
+const WINDOWS_INSTALL_FILES = [
+  'ui.html', 'start-proxy.cmd', 'proxy-ctl.cmd', 'cproxy.cmd',
+  'claude-astra.cmd', 'claude-gpt.cmd', 'claude-sol.cmd', 'install-commands.cmd',
+  'README.md', 'README.txt', 'CHANGELOG-v4.txt', 'CHANGELOG-v5.txt', 'proxy.config.json.example',
+  'project-astra.settings.local.json.example', 'claude-gpt-proxy.js', 'claude-proxy.cmd', 'proxy-paths.js', 'cli.js',
+  ...WINDOWS_EDITABLE_FILES,
+];
+
 function installWindows() {
   if (path.relative(__dirname, WINDOWS_INSTALL_DIR)) {
-    const files = [
-      'proxy-paths.js', 'claude-gpt-proxy.js', 'ui.html', 'behavior.md', 'extra-models.txt',
-      'claude-proxy.cmd', 'cproxy.cmd', 'start-proxy.cmd', 'proxy-ctl.cmd',
-      'claude-astra.cmd', 'claude-gpt.cmd', 'claude-sol.cmd', 'install-commands.cmd',
-      'README.md', 'README.txt', 'CHANGELOG-v4.txt', 'CHANGELOG-v5.txt', 'proxy.config.json.example',
-      'project-astra.settings.local.json.example', 'cli.js',
-    ];
-    for (const name of files) fs.accessSync(path.join(__dirname, name), fs.constants.R_OK);
+    for (const name of WINDOWS_INSTALL_FILES) fs.accessSync(path.join(__dirname, name), fs.constants.R_OK);
     fs.mkdirSync(WINDOWS_INSTALL_DIR, { recursive: true });
-    for (const name of files) {
+    for (const name of WINDOWS_INSTALL_FILES) {
       const destination = path.join(WINDOWS_INSTALL_DIR, name);
-      if ((name === 'behavior.md' || name === 'extra-models.txt') && fs.existsSync(destination)) continue;
+      if (WINDOWS_EDITABLE_FILES.includes(name) && fs.existsSync(destination)) continue;
       fs.copyFileSync(path.join(__dirname, name), destination);
     }
   }
   registerWindowsPath(true);
 }
+
+/** Stops the proxy and removes its Windows program files and user PATH entry. Returns false if shutdown fails. */
+async function uninstallWindows() {
+  if (!(await stop())) return false;
+  registerWindowsPath(false);
+  const launcher = process.env.CCP_UNINSTALL_LAUNCHER;
+  for (const name of WINDOWS_INSTALL_FILES) {
+    const file = path.join(WINDOWS_INSTALL_DIR, name);
+    if (!WINDOWS_EDITABLE_FILES.includes(name) && (!launcher || path.relative(launcher, file))) {
+      fs.rmSync(file, { force: true });
+    }
+  }
+  say('Uninstalled Claude GPT Proxy and removed its user PATH entry.');
+  say('Saved provider settings and logs are available for reinstall.');
+  return true;
+}
+
 function registerWindowsPath(add) {
   const ps = `
     $ErrorActionPreference = 'Stop'
@@ -315,7 +334,8 @@ const HELP = `claude-proxy - control the Claude Code proxy from any folder
                                           update Claude Code's settings.json (backup first; --full = replace from the template)
   claude-proxy claude [claude args...]    start the proxy if needed, then run Claude Code pointed at it
   claude-proxy doctor | logs [n] | cost | refresh | cmd <any proxy command>
-  claude-proxy install | uninstall        install for the current Windows user / remove the command from user PATH
+  claude-proxy install                    install for the current Windows user
+  claude-proxy uninstall                  stop the proxy and remove the installed program and its user PATH entry
 
 Order of values: command flags  >  proxy.config.json  >  environment (PowerShell: $env:ANTHROPIC_AUTH_TOKEN="..." )  >  extra-keys.txt / extra-models.txt
 `;
@@ -387,13 +407,12 @@ async function main() {
     case 'install': {
       if (!isWin) { say(`Add this to your shell profile:\n  export PATH="$PATH:${HOME_DIR}"\nand make the file executable:  chmod +x "${path.join(HOME_DIR, 'claude-proxy')}"`); return; }
       installWindows();
-      say(`Installed in ${WINDOWS_INSTALL_DIR} and registered it on your user PATH.\nOpen a new PowerShell window and run claude-proxy start.`);
+      say(`Installed in ${WINDOWS_INSTALL_DIR} and registered it on your user PATH.`);
       return;
     }
     case 'uninstall': {
       if (!isWin) return say('Remove the PATH line from your shell profile.');
-      registerWindowsPath(false);
-      say('Removed the proxy folder from your user PATH.');
+      if (!(await uninstallWindows())) process.exitCode = 1;
       return;
     }
     default: say(`Unknown command: ${cmd}\n`); say(HELP); process.exit(1);

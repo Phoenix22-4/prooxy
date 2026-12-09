@@ -8,15 +8,20 @@ function responses(req, res, b) {
   const m = state.mode;
   if (m.rejectInclude && b.include) { res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: "Unknown parameter: 'include' (encrypted_content not supported)" } })); }
   if (m.rejectReasoningInput && (b.input || []).some((x) => x.type === 'reasoning')) { res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'Invalid reasoning item: could not decrypt rs_1' } })); }
+  const usage = { input_tokens: 120, output_tokens: 40,
+    input_tokens_details: m.omitCacheUsage ? undefined : { cached_tokens: 100 } };
+  if (m.singleReply) {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify({ status: 'completed', output_text: 'All done.', usage: m.omitUsage ? undefined : usage }));
+  }
   res.writeHead(200, { 'content-type': 'text/event-stream' });
-  const usage = { input_tokens: 120, output_tokens: 40, input_tokens_details: { cached_tokens: 100 } };
   if (m.stopText) { sse(res, { type: 'response.output_text.delta', output_index: 0, delta: 'Hello wor' }); sse(res, { type: 'response.output_text.delta', output_index: 0, delta: 'ld STOP and more' }); return sse(res, { type: 'response.completed', response: { status: 'completed', usage, output: [] } }), res.end(); }
   sse(res, { type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning', id: 'rs_1' } });
   sse(res, { type: 'response.reasoning_summary_part.added', output_index: 0, summary_index: 0 });
   sse(res, { type: 'response.reasoning_summary_text.delta', output_index: 0, delta: LONG.slice(0, 200) });
   sse(res, { type: 'response.reasoning_summary_text.delta', output_index: 0, delta: LONG.slice(200) });
   sse(res, { type: 'response.output_item.done', output_index: 0, item: { type: 'reasoning', id: 'rs_1', summary: [{ text: LONG }], encrypted_content: b.include ? 'ENC123' : undefined } });
-  if (m.noTool) { sse(res, { type: 'response.output_text.delta', output_index: 1, delta: 'All done.' }); }
+  if (m.noTool) { sse(res, { type: 'response.output_text.delta', output_index: 1, delta: m.replyText ?? 'All done.' }); }
   else if (m.calls) {
     m.calls.forEach((c, i) => { const a = typeof c.args === 'string' ? c.args : JSON.stringify(c.args);
       sse(res, { type: 'response.output_item.added', output_index: i + 1, item: { type: 'function_call', call_id: 'call_c' + i, name: c.name, arguments: '' } });
@@ -60,4 +65,4 @@ const server = http.createServer((req, res) => {
     res.writeHead(404); res.end('{}');
   });
 });
-module.exports = { server, state };
+module.exports = { server, state, LONG };

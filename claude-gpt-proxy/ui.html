@@ -34,7 +34,7 @@ pre.snip{background:#0b0d11;border-radius:8px;padding:10px;overflow:auto;max-hei
  <div class="panel"><h2>Provider &amp; what the proxy learned</h2><div class="kv" id="learned"></div></div>
 </div>
 <div class="two">
- <div class="panel"><h2>Spend (estimate since start)</h2><div id="cost"></div></div>
+ <div class="panel"><h2>Reported usage and estimated spend</h2><div id="cost"></div><p class="mut">Estimates use the full input rate when cache pricing or usage is unavailable. Your provider account shows billed credits.</p></div>
  <div class="panel"><h2>Claude Code chats</h2><div id="chats"></div></div>
 </div>
 <div class="panel"><h2>Live log</h2><div id="log"></div></div>
@@ -51,7 +51,8 @@ pre.snip{background:#0b0d11;border-radius:8px;padding:10px;overflow:auto;max-hei
 <script>
 var $=function(i){return document.getElementById(i)};
 var esc=function(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})};
-var usd=function(n){return n?'$'+n.toFixed(n<1?4:2):'$0'};
+var usd=new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',maximumFractionDigits:6});
+var tokens=new Intl.NumberFormat('en-US');
 var k=function(n){n=n||0;return n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?(n/1e3).toFixed(1)+'k':String(n)};
 var pill=function(on,t){return '<span class="pill '+(on?'on':'off')+'">'+esc(t)+'</span>'};
 function kv(o){return o.map(function(r){return '<div>'+esc(r[0])+'</div><div>'+(r[2]?r[1]:esc(r[1]))+'</div>'}).join('')}
@@ -61,7 +62,9 @@ function render(s){
  var paused=s.pauseSec>0,bad=!!s.lastError&&s.totals.fail>0&&s.totals.ok===0;
  $('dot').className='dot '+(paused?'warn':bad?'bad':'ok');$('stat').textContent=paused?'paused '+s.pauseSec+'s (provider cool-down)':'running';
  var hit=s.cost.reduce(function(a,c){return a+c.in},0),ch=s.cost.reduce(function(a,c){return a+c.cached},0),sp=s.cost.reduce(function(a,c){return a+c.usd},0);
- var cards=[['Requests',s.totals.reqs],['OK',s.totals.ok],['Failed',s.totals.fail],['Running now',s.running.length],['Waiting in line',s.waiting],['Cache hit',hit?Math.round(ch*100/hit)+'%':'-'],['Spend ~',usd(sp)]];
+ var hasPrices=s.cost.some(function(c){return c.priced}), allPriced=s.cost.every(function(c){return c.priced});
+ var hasCacheTotals=hit&&s.cost.every(function(c){return !c.cacheUnreported});
+ var cards=[['Requests',s.totals.reqs],['OK',s.totals.ok],['Failed',s.totals.fail],['Running now',s.running.length],['Waiting in line',s.waiting],['Cache hit',hasCacheTotals?Math.round(ch*100/hit)+'%':'-'],[allPriced?'Est. spend':'Est. spend (priced models)',hasPrices?usd.format(sp):'-']];
  $('cards').innerHTML=cards.map(function(c){return '<div class="card"><div class="n">'+esc(c[1])+'</div><div class="l">'+esc(c[0])+'</div></div>'}).join('');
  $('running').innerHTML=table(['#','chat','model','size','time','doing',''],s.running.map(function(r){return ['#'+r.id,r.chat||'-',esc(r.model),r.msgs+' msgs ~'+k(r.est)+' tok',r.secs+'s',esc(r.phase),'<button class="sm" onclick="cmd(\'cancel '+r.id+'\')">cancel</button>']}));
  var sl=s.slots;
@@ -71,7 +74,10 @@ function render(s){
   ['Reasoning carried',pill(f.echoReasoning&&!L.noEcho,f.echoReasoning&&!L.noEcho?'on':'off'),1],['Live thinking',pill(f.thinkLive,f.thinkLive?'on':'off'),1],['Any model name',pill(f.passthrough,f.passthrough?'on':'off'),1],
   ['think tags (DeepSeek style)',pill(f.inlineThink,f.inlineThink?'on':'off'),1],['Prompt cache key',pill(f.cacheKey&&!L.noCacheKey,f.cacheKey&&!L.noCacheKey?'on':'off'),1],
   ['Model check',s.modelCheck],['Learned limits','max output '+(L.maxOutCap||'none')+', token param '+L.tokenParam+(L.noReasoning?', reasoning refused':'')+(L.noParallel?', no parallel flag':'')+(L.noIncModels.length?', no encrypted reasoning: '+L.noIncModels.join(','):'')],['Last error',s.lastError||'none']]);
- $('cost').innerHTML=table(['model','reqs','prompt','cache','out','spent'],s.cost.map(function(c){return [esc(c.model),c.reqs,k(c.in),c.in?Math.round(c.cached*100/c.in)+'%':'-',k(c.out),c.priced?usd(c.usd):'no price']}));
+ $('cost').innerHTML=table(['Model','Requests','Input tokens','Cached input','Output tokens','Est. USD'],s.cost.map(function(c){
+  var cache=c.cacheUnreported?(c.cacheUnreported===c.reqs?'unreported':tokens.format(c.cached)+' reported'):tokens.format(c.cached);
+  return [esc(c.model),c.reqs,tokens.format(c.in),cache,tokens.format(c.out),c.priced?usd.format(c.usd):'no rate'];
+ }));
  $('chats').innerHTML=table(['chat','model','running','requests','idle','folder'],s.chats.map(function(c){return ['#'+c.n,esc(c.model),c.run,c.reqs,c.idle+'s','<span class="mut">'+esc(c.cwd)+'</span>']}));
  var lg=$('log'),stick=lg.scrollTop+lg.clientHeight>=lg.scrollHeight-30;
  lg.innerHTML=s.log.map(function(l){var m=/^\s*\d\d:\d\d:\d\d\s+(\w+)/.exec(l);return '<div class="'+(m?m[1]:'')+'">'+esc(l)+'</div>'}).join('');if(stick)lg.scrollTop=lg.scrollHeight;
