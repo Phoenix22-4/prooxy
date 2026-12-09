@@ -1,0 +1,189 @@
+v4.2 rev 4 (cache fix, cost tracking)  -  version name stays v4.2
+ WHAT THE USAGE LOG SHOWED
+  - astra rows at ~150k prompt: $1.2 each when nothing was cached, $0.27 when the cache hit (15:03:46 row). sol rows: ~$0.03 on a hit, $0.11-0.17 on a miss.
+  - Output was tiny (54-121 tokens) so the cost is the input being re-sent, not the model "drawing" tokens. Price ratio 4x + cache discount 0.2 vs 0.1 + more misses
+    + bigger context = ~7x per hit and ~30x per miss compared with sol.
+  - sol rows 15:01:11 and 15:03:00 had a nearly identical 52k prefix two minutes apart and the second one missed: that is the provider's cache routing, not a changed request.
+ FIXES / ADDITIONS
+  1. prompt_cache_key is now sent (README promised it, the code never did). One stable key per chat + model + agent kind, so a gateway can send every step of a chat to the
+     same cache. If the provider rejects the field the proxy drops it by itself and says so. Optional cacheRetention ("24h") the same way.
+  2. Cache-miss diagnosis: every request is compared with the previous one of the same chat + model (instructions, tool list, every message). The log says CACHE MISS
+     (our request was identical -> provider did not reuse its cache) or CACHE RESET (Claude Code rewrote old history) with the tokens and dollars it cost.
+  3. Per-model cost tracking from the provider's usage: log line "cache 97% $0.274", commands cost / cache, logs\usage.csv, logs\proxy.log (rotates at 2 MB). Prices for sol and astra
+     are the agentrouter.org list; override in proxy.config.json "prices".
+  4. Usage was lost on non-stream replies (cached tokens read as 0, so Claude Code's context counter was wrong). Fixed.
+  5. Fallback model: a plain rate limit (429) no longer switches a chat to another model (that starts a cold cache and costs more). Only 5xx, 404 and "model not found"-type 400s do;
+     a generic 400 that merely contains the word "model" no longer marks astra as broken for 10 minutes (now 5 minutes, and only for real model errors).
+  6. Thinking blocks: duplicate steps are shown once and long steps are shortened at a sentence end instead of dropping a whole middle step; cut text ends in a clean "...".
+  7. behavior.md rewritten (XML sections: role, workflow, tool_use, file_reading, editing, documentation, domain_notes, thinking_notes, verification, communication, reporting,
+     effort_profiles). Documentation is asked only for new/changed public things and non-obvious logic, in each language's native format. New rule: batch independent tool calls in
+     one turn, because every turn re-sends the whole conversation.
+  - Nothing is compacted, trimmed or cut to save money. Compaction and tool-result limits are as before.
+  - Tested with a mock provider: two chats on two models at once, stable per-chat keys, key rejected by the provider, forced miss, history rewrite, non-stream client, failing astra
+    -> sol fallback, "model astra @2". NOT tested against the live agentrouter.org; whether it honours prompt_cache_key is what the new cost/cache commands will show.
+
+Claude->GPT proxy v4.0  (JavaScript, same files, same start-proxy.cmd)
+
+WHAT THE LOGS SHOWED (v3.2.1)
+ 1. After two broken streams the proxy switched to "single" (non-stream) replies. A 70-80k token request with a long answer
+    sends nothing for minutes in single mode, so every attempt hit the silence/idle limit, was cut (AgentRouter shows these as
+    "mistake / client cancelled request before upstream response / not stream / $0"), retried, cut again... and it never got
+    back to streaming because streaming only returned after 3 successes. That was the death spiral.
+ 2. Claude Code received NO bytes while the model was thinking or writing a big tool call (tool calls are sent when complete),
+    so a long turn looked dead to Claude Code.
+ 3. The big, expensive calls were real generation: ~22-28k output tokens per call (about $0.5 each in your usage log), 350-380 s.
+    That time is the model writing, not proxy overhead. Normal turns in your log took 7-30 s.
+ 4. "Autocompact thrashing": your requests already carry ~60-75k tokens before any work (system prompt + 25-38 tools + memory).
+    With autoCompactWindow=100000 Claude Code's compact threshold was ~67k, so it re-compacted every turn.
+
+WHAT v4 CHANGES
+ - Never falls back to single replies because of a broken stream. A broken stream is retried as a stream.
+   (Only if the provider explicitly says streaming is unsupported.)
+ - Early start + "ping" events every 10 s (like the real Anthropic API) so long thinking / big writes never look dead.
+ - Retries stay invisible to Claude Code until real output was sent; if the provider finally fails, Claude Code gets a proper
+   stream error (overloaded_error) it can retry, instead of a dead connection.
+ - "prompt is too long: N tokens > M maximum" is returned when the provider reports a context overflow, which makes Claude Code
+   compact instead of looping. /v1/models now reports max_input_tokens (config "contextWindow", default 200000).
+ - Token estimate is closer to real (chars/3.7 instead of /4).
+ - Effort "auto" (default): side requests (no tools, short answer) use reasoning "low"; real work keeps the provider default.
+   Type  effort low|medium|high|off|auto  in the proxy window any time. effort low is the biggest speed/cost lever.
+ - Claude Code's start-up "quota" probe is answered locally (no provider call).
+ - Structured-output requests (output_config.format json_schema) are passed through (used by helper/classifier calls).
+ - Truncated or slightly broken tool-call JSON is repaired before it reaches Claude Code.
+ - TCP keep-alive on provider sockets: a dead network is noticed in seconds. Idle/silence limits raised to 600 s.
+ - settings.json: autoCompactWindow 200000, BASH_MAX_OUTPUT_LENGTH 20000, MAX_MCP_OUTPUT_TOKENS 15000, API_TIMEOUT_MS 900000.
+   (Smaller tool outputs + bigger window = no thrashing. If your model's real window is smaller, set contextWindow in
+    proxy.config.json and autoCompactWindow to match.)
+
+UPGRADE
+ Close the old proxy window, copy this folder over the old one (keep your proxy.config.json), copy settings.json values
+ into %USERPROFILE%\.claude\settings.json (or replace the file), double-click start-proxy.cmd.
+ Tested here against a mock provider (slow reply, 502, dead stream, context overflow, truncated tool JSON, quota probe):
+ all passed with 0 non-stream calls. Not yet tested against the live AgentRouter.
+
+Added to 4.0 (Claude-like behaviour)
+ - behavior.md instruction layer, thinking blocks from reasoning summaries, tool-argument repair against the schema,
+   Anthropic-style cache usage, effort cap (maxEffort, default medium; effort client = uncapped), compaction window 100k in settings.json.
+
+Added to 4.0 (from studying free-claude-code and claude-code-proxy)
+ - doctor command, multiple API keys with automatic switch, fallback models, per-tier model/effort routing, text verbosity (short answers),
+   oversized tool-result trimming, requests-per-minute limit, richer XML behavior.md (work_style, editing_files, tool_use, verification, communication).
+
+Adjusted: main key and model are always your Windows variables; extra-keys.txt / extra-models.txt only add backups.
+Effort default = what Claude Code asks (high). Verbosity default = off.
+Adjusted again: works with no key/model variables (first line of extra-keys.txt / extra-models.txt is then the main one). Verbosity default = high.
+
+v4.1 (review fixes on top of the build above)
+ - FIX: when the model spends its whole output budget thinking (provider answer "incomplete", no text, no tool call) the proxy used to
+   hand Claude Code an empty "max tokens" reply. It now retries automatically with one effort level lower each time (high > medium > low).
+ - settings.json: autoCompactWindow and CLAUDE_CODE_AUTO_COMPACT_WINDOW 100000 -> 200000. Your requests already carry about 65k tokens
+   before any work, so a 100k window re-compacts every turn ("Autocompact is thrashing"). If your model's real window is smaller,
+   lower both numbers AND "contextWindow" in proxy.config.json together.
+ - Verified with a mock provider: recovery (502, dead stream, slow reply), pings, quota probe, context-overflow mapping, thinking blocks,
+   cache usage, tool-argument repair, oversized tool-result trimming, backup-key switching, fallback model, effort cap, summary fallback.
+ - Speed/cost note: effort follows Claude Code (high) and verbosity is high. Both make GPT write much more. For faster, cheaper turns type
+   in the proxy window:  effort medium   and   verbosity medium   (or low). Type  effort client  / verbosity high  to go back.
+
+==================== v4.2 ====================
+WHAT CHANGED (plain language)
+
+1. Thinking notes per tier  (proxy.config.json -> "tiers")
+   The "thinking" block Claude Code shows is the provider's own short summary of GPT's reasoning. The proxy cannot make GPT write
+   "goal / checked / decision / next", and it never invents text. What it does now:
+   - asks the provider for a summary mode that matches the effort: low = concise, medium = auto, high = detailed
+     (haiku always concise, fable always detailed, sonnet and opus follow the effort);
+   - trims and tidies the summary per tier: haiku = one bullet per step (heading + first sentence, max 600 characters),
+     sonnet = heading + two sentences (max 2000), opus = full steps (max 5000), fable = full steps (max 9000).
+     If a note is too long the middle steps are dropped, the first and last stay;
+   - if the provider refuses a mode (for example "concise") the proxy steps down to "auto" and remembers it, instead of
+     switching thinking off everywhere as v4.1 did.
+   Each tier also has its own effort and answer length (verbosity): haiku low/low, sonnet auto/medium, opus follows Claude Code/high,
+   fable high/high. Edit them in proxy.config.json -> tiers (fields: effort, summary, thinkChars, thinkStyle, verbosity).
+   "verbosity": "auto" means use the tier's value; a fixed value there (or  verbosity high  in the console) overrides all tiers.
+
+2. behavior.md rewritten as an XML instruction layer
+   Sections: role, workflow, file_reading, editing, documentation, verification, reporting, effort_profiles.
+   file_reading tells the model to grep first, read only the needed line ranges, never re-read unchanged files and keep command output
+   small, so the context grows slower. documentation asks for structured doc comments (C# XML docs: summary, param, returns, exception,
+   remarks, example) on new code only. The proxy adds <active_profile>haiku|sonnet|opus|fable</active_profile> to every tool request so
+   the model knows which depth to use. It is plain text you can edit; the proxy re-reads it when it changes. Size: about 1,000 tokens.
+
+3. Models: sol and astra, and a different model in every chat
+   "sol" = your main model (the ANTHROPIC_MODEL Windows variable, today gpt-6.1-sol - I did not hard-code "gpt-sol").
+   "astra" = proxy.config.json -> aliases.astra, default gpt-6-astra (the name you gave me; verify it, see risks).
+   Slots: haiku -> sol, sonnet -> sol, opus -> astra, fable -> astra (change in "slots").
+   Every Claude Code chat sends the model name it is using and the proxy follows THAT chat's name, so chat 1 can run astra
+   (/model in that chat) while chat 2 stays on sol. Windows variables / settings.json are only the starting default of a new chat.
+   Console commands (proxy window, or proxy-ctl):
+     chats                    list every chat: number, model, tier, what is running, folder, how it was recognised
+     model                    routing, slots, the Claude Code settings.json values, models marked as failing, chats
+     model astra              the one running chat switches to astra (only that chat; settings.json is NOT touched)
+     model astra @2           chat #2 only. With several chats running, the command asks which one
+     model astra all          every known chat, and the default for new chats (writes settings.json)
+     model default astra      the model NEW chats start with (writes settings.json); running chats keep theirs
+     model opus=sol           change one slot (writes ANTHROPIC_DEFAULT_OPUS_MODEL etc.)
+     model auto [@N]          give the chat(s) back to their own Claude Code model; plain "model auto" also restores settings.json
+   A console switch changes where the proxy sends that chat's requests. It cannot change the model label inside that chat's Claude Code
+   (settings.json is shared by all chats): use /model in that chat for the label, and the proxy follows. Until Claude Code sends the new
+   name the proxy redirects the old one for that chat (not for short side requests); when the new name appears, or you switch back with
+   /model, the redirect ends by itself.
+   settings.json writes (only "model default", "model ... all", slot commands): only "model" and env.ANTHROPIC_MODEL (or the slot variable)
+   are touched; refuses if the file is not valid JSON; dated backup (settings.json.proxy-backup-YYYY-MM-DD); written through a temp file.
+   Turn writing off with "syncSettings": false.
+   Fallback: if a model fails (404, model error, 5xx, 429 after retries) the same request is retried on the next model: sol first
+   (for astra or any other id), then the backups in extra-models.txt. A failed model is skipped for 10 minutes (404 / model errors) or
+   30 seconds (5xx / 429), so you do not pay a failed attempt on every request.
+
+   To START a chat on a model: claude-astra.cmd / claude-sol.cmd (claude --model ...), or project-astra.settings.local.json.example in a
+   folder's .claude\settings.local.json, or /model inside the chat. See README.txt.
+
+4. Several chats at once: fair scheduling
+   Before, all requests stood in one first-come-first-served line, and a retried request went to the back. One chat with many parallel
+   requests (subagents, parallel tools) made every other chat wait behind it, until Claude Code gave up with an API error.
+   Now (config: concurrency = normal limit, default 3; maxConcurrency = hard cap, default 6):
+   - a chat that is running nothing is always let in at once (up to the hard cap), so a chat can never be starved;
+   - when a slot frees up, the chat with the fewest running requests goes first; then short side requests (title, summaries) before big
+     ones; then the oldest request (retries keep their original place);
+   - a chat cannot take more than the normal limit while others are waiting;
+   - a request cancelled while waiting leaves the line immediately and never reaches the provider;
+   - a 429 still pauses everyone for a moment (it is the provider's quota), but they resume in the same fair order.
+   Chats are recognised by the session id Claude Code sends (header or request metadata); if it sends neither, by a fingerprint of the
+   chat's first message ("chats" shows  via=header | metadata | fingerprint ).
+
+DEFECTS FOUND IN v4.1 (verified in the code or in tests)
+ - Explicit GPT ids bypassed the tier table, so every slot got the same model whenever Claude Code sent the same id; the console
+   "model <id>" only changed the proxy's default and never told Claude Code.
+ - One rejected summary parameter switched thinking text off for good; now it steps down one mode and remembers.
+ - Fallback models were a global list tried on every request, with no memory that a model was down.
+ - Thinking text had no length or shape control, and behavior.md had nothing for different depths.
+ - The request line was first-come-first-served across all chats, and retries lost their place; cancelled-while-waiting requests
+   stayed in line until their turn.
+ - (found while testing v4.2) the console accepted "model all" as if "all" were a model id; it is now refused.
+
+RISKS
+ - "gpt-6-astra" is the name you gave me; I could not check it against the provider. If it is wrong the first request pays one 404, then
+   sol answers (tested) - but you would not really be using astra. Check the name with the provider's model list.
+ - I could not verify which chat/session signal your Claude Code version sends. If it sends neither the header nor the metadata, chats are
+   told apart by their first message: two chats that start with the same first message and system prompt merge into one (they then share
+   one fairness turn and "model ... @N"), and a subagent may count as its own chat (it then gets its own guaranteed slot). Per-chat MODEL
+   choice does not depend on this: it follows the name each chat sends.
+ - Writing Claude Code's settings.json (only for default / all / slot commands): guarded as described, but it is a file Claude Code owns.
+   A project-level .claude/settings.json or settings.local.json overrides the user-level one. Whether Claude Code reloads "model" while
+   running is unverified.
+ - haiku and sonnet use the same id, so the proxy cannot tell them apart by name: short requests without tools get the haiku profile,
+   everything else on sol gets sonnet (a haiku-slot subagent with tools therefore gets the sonnet profile).
+ - Thinking notes need the provider to allow reasoning summaries (some accounts need verification); otherwise there is no thinking block.
+ - More parallel requests (hard cap 6) can hit the provider's own rate limit sooner; the proxy then waits and retries, and you can lower
+   maxConcurrency or concurrency.
+ - Defaults changed on purpose: sonnet answers at "medium" verbosity (was high everywhere); opus follows Claude Code's effort uncapped,
+   which can be slow and costly (your log showed about $0.5 per big call). Lower it with: effort medium
+ - behavior.md only helps if the model follows it; I could not measure its effect on real tasks.
+
+NOT TESTED AGAINST THE LIVE PROVIDER
+ gpt-6-astra existing; concise/detailed summary modes and text.verbosity "low" being accepted by AgentRouter; which session signal Claude
+ Code sends; Claude Code reloading settings.json; real /model behaviour; real provider rate limits with several chats; Windows rename over
+ an existing settings.json (antivirus or Claude Code holding the file); quality of behavior.md on real development tasks.
+ TESTED (mock provider): 31 checks for slots, tiers, per-chat model switching, settings sync (incl. broken file, backup, restore),
+ fallback astra -> sol with cooldown, summary step-down, tier thinking notes; 7 checks for fair scheduling (a chat flooding the proxy
+ while two others are served at once, chats taking turns, short requests first, cancelled-while-waiting, two models at the same time,
+ hard cap); plus all v4.1 recovery tests (502, dead stream, slow reply, context overflow, thinking-budget retry, trimming, key switching).

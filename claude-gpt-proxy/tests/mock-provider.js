@@ -1,0 +1,63 @@
+'use strict';
+// Small fake provider (Responses + Chat Completions) used only by run-tests.js. It records what the proxy sent.
+const http = require('http');
+const state = { last: null, all: [], mode: {} };
+const sse = (res, obj) => res.write('data: ' + JSON.stringify(obj) + '\n\n');
+const LONG = 'I need to look at the file first and then decide what to change. '.repeat(8);
+function responses(req, res, b) {
+  const m = state.mode;
+  if (m.rejectInclude && b.include) { res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: "Unknown parameter: 'include' (encrypted_content not supported)" } })); }
+  if (m.rejectReasoningInput && (b.input || []).some((x) => x.type === 'reasoning')) { res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'Invalid reasoning item: could not decrypt rs_1' } })); }
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  const usage = { input_tokens: 120, output_tokens: 40, input_tokens_details: { cached_tokens: 100 } };
+  if (m.stopText) { sse(res, { type: 'response.output_text.delta', output_index: 0, delta: 'Hello wor' }); sse(res, { type: 'response.output_text.delta', output_index: 0, delta: 'ld STOP and more' }); return sse(res, { type: 'response.completed', response: { status: 'completed', usage, output: [] } }), res.end(); }
+  sse(res, { type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning', id: 'rs_1' } });
+  sse(res, { type: 'response.reasoning_summary_part.added', output_index: 0, summary_index: 0 });
+  sse(res, { type: 'response.reasoning_summary_text.delta', output_index: 0, delta: LONG.slice(0, 200) });
+  sse(res, { type: 'response.reasoning_summary_text.delta', output_index: 0, delta: LONG.slice(200) });
+  sse(res, { type: 'response.output_item.done', output_index: 0, item: { type: 'reasoning', id: 'rs_1', summary: [{ text: LONG }], encrypted_content: b.include ? 'ENC123' : undefined } });
+  if (m.noTool) { sse(res, { type: 'response.output_text.delta', output_index: 1, delta: 'All done.' }); }
+  else if (m.calls) {
+    m.calls.forEach((c, i) => { const a = typeof c.args === 'string' ? c.args : JSON.stringify(c.args);
+      sse(res, { type: 'response.output_item.added', output_index: i + 1, item: { type: 'function_call', call_id: 'call_c' + i, name: c.name, arguments: '' } });
+      sse(res, { type: 'response.function_call_arguments.delta', output_index: i + 1, delta: a });
+      sse(res, { type: 'response.output_item.done', output_index: i + 1, item: { type: 'function_call', call_id: 'call_c' + i, name: c.name, arguments: a } }); });
+  }
+  else {
+    sse(res, { type: 'response.output_item.added', output_index: 1, item: { type: 'function_call', call_id: 'call_1', name: 'Read', arguments: '' } });
+    sse(res, { type: 'response.function_call_arguments.delta', output_index: 1, delta: '{"file_path":"a.txt","limit":"5"}' });
+    sse(res, { type: 'response.output_item.done', output_index: 1, item: { type: 'function_call', call_id: 'call_1', name: 'Read', arguments: '{"file_path":"a.txt","limit":"5"}' } });
+  }
+  sse(res, { type: 'response.completed', response: { status: 'completed', usage, output: [] } });
+  res.end();
+}
+function chat(req, res, b) {
+  const m = state.mode;
+  if (m.rejectReasoningContent && (b.messages || []).some((x) => x.reasoning_content !== undefined)) { res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'unknown field reasoning_content' } })); }
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  const ch = (delta, fin) => sse(res, { choices: [{ index: 0, delta, finish_reason: fin || null }] });
+  if (m.thinkTag) { ch({ content: '<thi' }); ch({ content: 'nk>plan the ' }); ch({ content: 'answer</th' }); ch({ content: 'ink>\n\nThe answer is 42.' }); ch({}, 'stop'); }
+  else {
+    ch({ reasoning_content: 'First I should read the file. ' }); ch({ reasoning_content: 'Then answer.' });
+    ch({ tool_calls: [{ index: 0, id: 'call_9', function: { name: 'Read', arguments: '{"file_path":' } }] });
+    ch({ tool_calls: [{ index: 0, function: { arguments: '"b.txt"}' } }] }); ch({}, 'tool_calls');
+  }
+  sse(res, { choices: [], usage: { prompt_tokens: 50, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 0 } } });
+  res.write('data: [DONE]\n\n'); res.end();
+}
+const server = http.createServer((req, res) => {
+  const c = []; req.on('data', (x) => c.push(x)); req.on('end', () => {
+    let b = {}; try { b = JSON.parse(Buffer.concat(c).toString('utf8') || '{}'); } catch (_) { /* ignore */ }
+    if (req.method === 'GET' && req.url.endsWith('/models')) {
+      if (req.headers.authorization === 'Bearer test-denied-token') { res.writeHead(401); return res.end(); }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ data: [{ id: 'gpt-test' }, { id: 'deepseek-test' }, { id: 'gpt-6.1-sol' }] }));
+    }
+    if (b.model === 'gpt-nope') { res.writeHead(404, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'The model gpt-nope does not exist or you do not have access to it' } })); }
+    const rec = { url: req.url, body: b }; state.last = rec; state.all.push(rec);
+    if (req.url.endsWith('/responses')) return responses(req, res, b);
+    if (req.url.endsWith('/chat/completions')) return chat(req, res, b);
+    res.writeHead(404); res.end('{}');
+  });
+});
+module.exports = { server, state };

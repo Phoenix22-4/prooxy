@@ -1,0 +1,123 @@
+v5.1 - what is new (plain words)
+(v5.1 = v5.0 + the tool-use section below. Section numbers 1-4 are v5.0.)
+
+WHY THIS VERSION
+v4.2 was already good at staying alive (retries, keys, cache, cost). What it did not do well was "think like Claude" and "work with any model".
+v5.0 fixes that. Everything below was tested here with a fake provider (node tests\run-tests.js, 50 checks). It is NOT yet tested on the real agentrouter.org.
+
+1. GPT keeps its thinking between tool calls  (biggest change)
+   Before: every time GPT used a tool, the next request started with GPT having forgotten its own reasoning.
+   Now: the proxy asks the provider for the encrypted reasoning (include: reasoning.encrypted_content), hides it inside the thinking block's
+   signature, and Claude Code sends it back on the next turn. The proxy turns it into a "reasoning" item right before the tool call.
+   - If the provider has no summary text, you get a redacted_thinking block (like Anthropic's) so the state is still kept.
+   - Reasoning from another model is never sent (so switching sol <-> astra is safe).
+   - If the provider refuses it, the proxy retries without it and learns. "refresh" tries again.
+   Turn off: "echoReasoning": false
+
+2. Any OpenAI-style model name works
+   Before: only names starting with gpt / o1 / codex were passed on. Anything else (deepseek, kimi, qwen, glm, gemini...) silently became your default model.
+   Now: every name that is not a Claude name goes to the provider as it is. Switch with /model deepseek-xxx.
+   Turn off: "passthroughModels": false
+   Chat Completions models also get:
+   - reasoning_content is shown as thinking and sent back during tool use (needed by DeepSeek / Kimi style models). "chatReasoningEcho": auto|on|off
+   - reasoning_effort is sent together with tools (OpenAI itself refuses this, so auto = only for non-OpenAI names; learns by itself).
+   - <think>...</think> at the start of an answer becomes a thinking block. "inlineThink": false to stop.
+   - extraBody: extra request fields per model name (like LiteLLM extra_body). See proxy.config.json.example.
+
+3. Thinking is shown while it is written (opus / fable tiers, style "full")
+   Short thoughts (under 300 characters) are still held back so a failed request can be retried quietly. "thinkLive": false to go back to one block.
+   sonnet / haiku keep the short tidy notes.
+
+4. Smaller protocol fixes
+   - disable_parallel_tool_use from Claude Code -> parallel_tool_calls:false.
+   - PDF / text "document" blocks are passed on (input_file / file).
+   - stop_sequences work on the Responses API too (the proxy cuts the text itself and reports stop_reason stop_sequence).
+   - Tool schemas without type / properties are fixed before sending (some providers refuse them).
+   - content_filter is reported as stop_reason refusal.
+   - stream:false clients now get the thinking block (before it turned into an empty text block).
+   - A reply with only thinking gets an empty text block so Claude Code never sees an empty message.
+
+5. Tool use is repaired so Claude Code's own tools accept it  (new in v5.1)
+   GPT often calls tools almost right. The proxy now fixes these before Claude Code sees them:
+   - Tool name: "read", "functions.Read" -> Read.
+   - Argument name: path / file / filepath -> file_path, cmd -> command, old_str / new_str -> old_string / new_string, regex -> pattern, and so on.
+     This only happens when the tool really has the right name and the call is missing it.
+   - Extra keys that the tool does not allow are removed (Claude Code tools say additionalProperties:false).
+   - Relative path -> full path, for tools whose own text says "absolute path" (Read, Edit, Write, NotebookEdit). The folder comes from the
+     "Primary working directory" line that Claude Code puts in its system prompt.
+   - Wrong enum words: "Files_With_Matches" -> files_with_matches, "in-progress" -> in_progress, "done" -> completed.
+   - A command sent as a list ["npm","test"] -> "npm test". Numbers sent as text -> numbers. "true" -> true. null on optional fields is removed.
+   - TodoWrite: a missing activeForm is filled from content.
+   - The same call written twice in one turn is sent once.
+   - The same repair now also runs when the client does not stream (before it did not).
+   If the arguments are broken JSON that cannot be repaired, the proxy still sends an empty call and logs a warning (Claude Code then returns an error and GPT tries again).
+
+6. behavior.md has two new parts
+   <claude_code_native_tools>: short rules for Read / Edit / Write / Grep / Glob / Bash / TodoWrite / Task (absolute paths, Read before Edit, no parallel edits on one file, etc).
+   <claude_code_style>: short terminal-style answers, path:line references, one sentence before the first tool call.
+   NOTE: this zip replaces behavior.md. If you changed your own behavior.md, copy your changes into the new one (or keep your old file and paste the two new parts in).
+   The same text is also built into the proxy as the fallback when behavior.md is missing.
+
+7. Dashboard (new in v5.1, like the LiteLLM admin page)
+   When the proxy starts it prints a big CLAUDE CODE PROXY banner and opens http://127.0.0.1:8787/ui in your browser.
+   The page refreshes every 2 seconds and shows: requests (total / ok / failed / running / waiting), cache hit and spend, every running request
+   with a Cancel button, model routing, what the proxy learned about the provider (which features are on or refused), spend per model,
+   your Claude Code chats, the live log, buttons for refresh / doctor / stream / thinking / effort, and a copy-ready Claude Code settings snippet.
+   - Only this computer can open it. API keys are never shown. The buttons only work from the page itself.
+   - Stop the browser opening: "openUi": false in proxy.config.json (or PROXY_OPEN_UI=0). Turn the page off: "ui": false.
+   - Plain GET / still answers the JSON health check, so nothing that already worked changes.
+   - The page file is ui.html next to the proxy. You can edit it.
+
+8. settings.json is now shaped like your own template
+   Same keys and layout (env block, permissions with plain Bash / Read / Edit ..., modelSettings, autoCompact ...).
+   Changes: ANTHROPIC_BASE_URL points to this proxy (http://127.0.0.1:8787), ANTHROPIC_AUTH_TOKEN is a placeholder (the proxy uses its own
+   provider key from your Windows variable), and every model slot is gpt-6.2-sol.
+   Kept from before: CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS and DISABLE_NON_ESSENTIAL_MODEL_CALLS (they stop extra calls the provider does not need).
+   Dropped from before: the 100+ old per-command allow lines (plain "Bash" covers them) and the deny list (Agent, AskUserQuestion, Artifact,
+   Workflow, ScheduleWakeup, SendFeedback, ReportFindings, ListAgents). Your template has no deny list, so sub-agents are ON now.
+   To switch them off again add this under permissions:  "deny": ["Agent","AskUserQuestion"]
+   The default model name in start-proxy.cmd and the config example is gpt-6.2-sol (prices copied from 6.1 - set the real ones in "prices").
+
+9. The claude-proxy command (new in v5.1) - use it from any folder
+   One time:  double-click install-commands.cmd (it adds this folder to your PATH), then open a NEW PowerShell window.
+   Then, from anywhere:
+     claude-proxy setup                  asks for URL, token (typed hidden) and model, saves them, can update Claude Code settings too
+     claude-proxy set url https://...    save one value      (set token  = hidden prompt,  set model gpt-xxx)
+     claude-proxy config                 shows what will be used and where each value comes from (token is hidden)
+     claude-proxy start                  starts the proxy in its own window with the live log (and the dashboard)
+     claude-proxy start --model gpt-xxx --token sk-... --url https://...    values for this run only
+     claude-proxy start --background     no window, log in logs\proxy-background.log
+     claude-proxy stop | restart | status | ui | doctor | logs | cost | refresh
+     claude-proxy models                 the models your provider really has
+     claude-proxy model gpt-xxx          switches the model everywhere at once (proxy.config.json + Claude Code settings.json + the running proxy)
+     claude-proxy settings               updates Claude Code's settings.json (keeps your other settings, makes a backup first)
+     claude-proxy settings --full        replaces it from the settings.json template in this folder (backup first)
+     claude-proxy settings --dry-run     shows what would change and writes nothing
+     claude-proxy claude                 starts the proxy if needed and then Claude Code, already pointed at it
+   Short name: cproxy.   Everything still works the old way too (start-proxy.cmd, proxy-ctl.cmd).
+   Order of values: command flags > proxy.config.json > PowerShell / Windows variables ($env:ANTHROPIC_AUTH_TOKEN ...) > extra-keys.txt / extra-models.txt.
+   Note: your token is saved as plain text in proxy.config.json (like a Windows variable would be). Do not share that file.
+   Safety: if the provider URL is the proxy itself (a leftover ANTHROPIC_BASE_URL from Claude Code), the proxy now says so instead of calling itself.
+   The commands were tested on Linux with a fake provider. The Windows parts (new window, PATH install) use standard cmd / PowerShell calls but were not run on Windows here.
+
+10. "There's an issue with the selected model (gpt-6.2-sol)" - what it means and the fix
+   Claude Code prints that line when the proxy hands back a "not found" error for the model. It hides the real message.
+   It means: the provider refused the model name gpt-6.2-sol with your token (name does not exist there, or the token has no access to it).
+   The name came from your message ("sol 6.2"); I could not check that it exists at your provider.
+   What changed:
+   - On start the proxy asks the provider for its model list and warns if your model is missing (also shown on the dashboard).
+   - When the provider refuses the model, Claude Code now gets a normal error with the real reason, the provider's model list and the exact fix.
+     (It is sent as a 400, because for a 404 Claude Code swaps in its own short line.)
+   - "claude-proxy models" shows the list, "claude-proxy model <name>" fixes it everywhere in one go. Names not in the list are refused.
+   - Inside the proxy window the same list is the  models  command.
+   Quick fix now:   claude-proxy models      then      claude-proxy model <a name from the list>      then restart Claude Code.
+
+WHAT IS STILL NOT DONE (honest list)
+   - Tool arguments are sent when complete, not piece by piece (needed for the "5" -> 5 repair).
+   - Models without real function calling cannot use tools; the proxy does not guess tool calls from plain text.
+   - Anthropic server tools (web_search etc.) are dropped, not mapped.
+   - Whether agentrouter.org accepts include / reasoning items is unknown until you run it. Watch the log for the INFO lines about "refused".
+
+UPGRADE
+   Close the old proxy window, copy this folder over the old one (keep proxy.config.json), start-proxy.cmd. No new settings are needed.
+   Check: run  node tests\run-tests.js  (or double-click run-tests.cmd).

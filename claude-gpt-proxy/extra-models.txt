@@ -1,0 +1,7 @@
+# Extra models (optional) - one per line. Lines starting with # are ignored.
+# Main model = your Windows variable ANTHROPIC_MODEL. If that is NOT set, the first line here becomes the main model.
+# The other lines are backups, tried in order only when the main model fails. They also appear in /model.
+# After editing, type  refresh  in the proxy window (no restart needed).
+#
+# gpt-6.2-sol
+# gpt-6.1-astar

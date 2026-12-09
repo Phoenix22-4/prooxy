@@ -1,0 +1,6 @@
+/proxy.config.json
+/proxy.config.json.*.tmp
+/settings.json
+/extra-keys.txt
+/logs/
+.env*

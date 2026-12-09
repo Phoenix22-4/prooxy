@@ -1,5 +1,7 @@
 # Claude Code proxy v3.0
 
+The Windows package installs and starts the proxy with one PowerShell command. [Windows setup](claude-gpt-proxy/README.md)
+
 Runs **Claude Code** through a relay (api.justwoker.icu) that strips Claude Code's tools.  
 Zero npm dependencies · Node 18+ required.
 

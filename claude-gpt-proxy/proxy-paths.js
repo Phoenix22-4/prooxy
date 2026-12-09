@@ -1,0 +1,32 @@
+'use strict';
+/** Shared locations for the proxy's installed files, configuration and logs. */
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const installDir = path.resolve(process.env.CCP_HOME || __dirname);
+const localAppData = path.resolve(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'));
+const useUserDir = process.platform === 'win32' && !process.env.CCP_HOME && !process.env.PROXY_CONFIG;
+const configName = 'proxy.config.json';
+const defaultDir = useUserDir ? path.join(localAppData, 'ClaudeGPTProxy') : installDir;
+const configFile = path.resolve(process.env.PROXY_CONFIG || path.join(defaultDir, configName));
+const dataDir = path.dirname(configFile);
+const logDir = path.join(dataDir, 'logs');
+
+/**
+ * Finds a file beside the config, with a Windows fallback for in-place upgrades.
+ * @param {string} name Filename within the data directory.
+ * @returns {string} Absolute path, which may not exist on a fresh install.
+ */
+function dataFile(name) {
+  const preferred = path.join(dataDir, name);
+  const legacy = path.join(installDir, name);
+  return useUserDir && !fs.existsSync(preferred) && fs.existsSync(legacy) ? legacy : preferred;
+}
+
+/** @returns {string} The config to read before the next write to configFile. */
+function configFileToRead() {
+  return useUserDir ? dataFile(configName) : configFile;
+}
+
+module.exports = { installDir, localAppData, configFile, configFileToRead, dataFile, logDir };
