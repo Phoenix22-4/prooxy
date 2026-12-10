@@ -1,90 +1,792 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Claude Code Proxy</title>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#181f37">
+<title>Claude Code Proxy Dashboard</title>
 <style>
-:root{--bg:#0f1115;--panel:#171a21;--line:#262b36;--tx:#e6e9ef;--mut:#8b93a5;--ok:#3ecf8e;--bad:#ff6b6b;--warn:#ffc857;--acc:#7aa2ff}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.45 system-ui,Segoe UI,Roboto,sans-serif}
-header{display:flex;align-items:center;gap:14px;padding:14px 22px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:2}
-h1{font-size:19px;margin:0;letter-spacing:.3px}h1 b{color:var(--acc)}h2{font-size:13px;text-transform:uppercase;letter-spacing:.8px;color:var(--mut);margin:0 0 10px}
-.chip{border:1px solid var(--line);border-radius:99px;padding:2px 10px;color:var(--mut);font-size:12px}
-.dot{width:10px;height:10px;border-radius:50%;background:var(--mut);display:inline-block;margin-right:6px}.dot.ok{background:var(--ok)}.dot.bad{background:var(--bad)}.dot.warn{background:var(--warn)}
-main{padding:20px 22px;display:grid;gap:16px;max-width:1280px;margin:auto}
-.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}
-.card,.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
-.card .n{font-size:26px;font-weight:600}.card .l{color:var(--mut);font-size:12px}
-table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);font-size:13px;vertical-align:top}th{color:var(--mut);font-weight:500}
-.two{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(380px,1fr))}
-.kv{display:grid;grid-template-columns:150px 1fr;gap:4px 10px;font-size:13px}.kv div:nth-child(odd){color:var(--mut)}
-code,pre{font-family:ui-monospace,Consolas,monospace;font-size:12px}
-#log{height:300px;overflow:auto;background:#0b0d11;border-radius:8px;padding:8px;white-space:pre-wrap}
-.OK{color:var(--ok)}.FAIL,.WARN{color:var(--bad)}.WARN{color:var(--warn)}.INFO{color:var(--acc)}.WAIT{color:var(--mut)}
-button{background:#222838;color:var(--tx);border:1px solid var(--line);border-radius:7px;padding:6px 12px;cursor:pointer;font-size:13px}button:hover{border-color:var(--acc)}
-button.sm{padding:2px 8px;font-size:12px}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-pre.snip{background:#0b0d11;border-radius:8px;padding:10px;overflow:auto;max-height:260px;margin:8px 0}
-.mut{color:var(--mut)}.pill{padding:1px 8px;border-radius:99px;font-size:12px;border:1px solid var(--line)}
-.pill.on{color:var(--ok);border-color:#1f5c42}.pill.off{color:var(--warn);border-color:#6b5420}
-</style></head><body>
-<header><h1>Claude Code <b>Proxy</b></h1><span class="chip" id="ver">v?</span><span class="chip"><i class="dot" id="dot"></i><span id="stat">connecting…</span></span>
-<span class="chip" id="up"></span><span style="flex:1"></span><span class="mut" id="when"></span></header>
-<main>
-<div class="grid" id="cards"></div>
-<div class="panel"><h2>Running requests</h2><div id="running"></div></div>
-<div class="two">
- <div class="panel"><h2>Models &amp; routing</h2><div class="kv" id="routing"></div></div>
- <div class="panel"><h2>Provider &amp; what the proxy learned</h2><div class="kv" id="learned"></div></div>
-</div>
-<div class="two">
- <div class="panel"><h2>Reported usage and estimated spend</h2><div id="cost"></div><p class="mut">Estimates use the full input rate when cache pricing or usage is unavailable. Your provider account shows billed credits.</p></div>
- <div class="panel"><h2>Claude Code chats</h2><div id="chats"></div></div>
-</div>
-<div class="panel"><h2>Live log</h2><div id="log"></div></div>
-<div class="two">
- <div class="panel"><h2>Controls</h2>
-  <div class="row"><button onclick="cmd('refresh')">Refresh connections</button><button onclick="cmd('models')">List provider models</button><button onclick="cmd('doctor')">Run doctor test</button><button onclick="cmd('cost reset')">Reset spend</button></div>
-  <div class="row" style="margin-top:8px"><span class="mut">Stream to provider:</span><button class="sm" onclick="cmd('stream auto')">auto</button><button class="sm" onclick="cmd('stream on')">on</button><button class="sm" onclick="cmd('stream off')">off</button></div>
-  <div class="row" style="margin-top:8px"><span class="mut">Thinking:</span><button class="sm" onclick="cmd('thinking auto')">auto</button><button class="sm" onclick="cmd('thinking on')">on</button><button class="sm" onclick="cmd('thinking off')">off</button>
-   <span class="mut">Effort:</span><button class="sm" onclick="cmd('effort client')">client</button><button class="sm" onclick="cmd('effort low')">low</button><button class="sm" onclick="cmd('effort medium')">medium</button><button class="sm" onclick="cmd('effort high')">high</button></div>
-  <pre class="snip" id="out" style="max-height:180px">Output of a control appears here.</pre></div>
- <div class="panel"><h2>Connect Claude Code</h2><div class="mut">Put this in <code>~/.claude/settings.json</code> (the zip also has install-settings.cmd):</div><pre class="snip" id="snip"></pre><button onclick="copySnip()">Copy</button></div>
-</div>
-</main>
-<script>
-var $=function(i){return document.getElementById(i)};
-var esc=function(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})};
-var usd=new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',maximumFractionDigits:6});
-var tokens=new Intl.NumberFormat('en-US');
-var k=function(n){n=n||0;return n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?(n/1e3).toFixed(1)+'k':String(n)};
-var pill=function(on,t){return '<span class="pill '+(on?'on':'off')+'">'+esc(t)+'</span>'};
-function kv(o){return o.map(function(r){return '<div>'+esc(r[0])+'</div><div>'+(r[2]?r[1]:esc(r[1]))+'</div>'}).join('')}
-function table(h,rows){if(!rows.length)return '<span class="mut">nothing yet</span>';return '<table><tr>'+h.map(function(x){return '<th>'+esc(x)+'</th>'}).join('')+'</tr>'+rows.map(function(r){return '<tr>'+r.map(function(c){return '<td>'+c+'</td>'}).join('')+'</tr>'}).join('')+'</table>'}
-function render(s){
- $('ver').textContent='v'+s.version+' rev '+s.rev;$('up').textContent='up '+s.upMin+' min';$('when').textContent=new Date().toLocaleTimeString();
- var paused=s.pauseSec>0,bad=!!s.lastError&&s.totals.fail>0&&s.totals.ok===0;
- $('dot').className='dot '+(paused?'warn':bad?'bad':'ok');$('stat').textContent=paused?'paused '+s.pauseSec+'s (provider cool-down)':'running';
- var hit=s.cost.reduce(function(a,c){return a+c.in},0),ch=s.cost.reduce(function(a,c){return a+c.cached},0),sp=s.cost.reduce(function(a,c){return a+c.usd},0);
- var hasPrices=s.cost.some(function(c){return c.priced}), allPriced=s.cost.every(function(c){return c.priced});
- var hasCacheTotals=hit&&s.cost.every(function(c){return !c.cacheUnreported});
- var cards=[['Requests',s.totals.reqs],['OK',s.totals.ok],['Failed',s.totals.fail],['Running now',s.running.length],['Waiting in line',s.waiting],['Cache hit',hasCacheTotals?Math.round(ch*100/hit)+'%':'-'],[allPriced?'Est. spend':'Est. spend (priced models)',hasPrices?usd.format(sp):'-']];
- $('cards').innerHTML=cards.map(function(c){return '<div class="card"><div class="n">'+esc(c[1])+'</div><div class="l">'+esc(c[0])+'</div></div>'}).join('');
- $('running').innerHTML=table(['#','chat','model','size','time','doing',''],s.running.map(function(r){return ['#'+r.id,r.chat||'-',esc(r.model),r.msgs+' msgs ~'+k(r.est)+' tok',r.secs+'s',esc(r.phase),'<button class="sm" onclick="cmd(\'cancel '+r.id+'\')">cancel</button>']}));
- var sl=s.slots;
- $('routing').innerHTML=kv([['Main model',s.model],['sol / astra',s.aliases.sol+'  /  '+s.aliases.astra],['haiku / sonnet',sl.haiku+'  /  '+sl.sonnet],['opus / fable',sl.opus+'  /  '+sl.fable],['Model list',s.models.join(', ')||'-'],['Fallbacks',s.fallbacks.join(', ')||'none'],['API keys loaded',s.keys],['Effort',s.effort+' (cap '+s.maxEffort+')'],['Thinking / behavior',s.thinking+' / '+s.behavior]]);
- var L=s.learned,f=s.features;
- $('learned').innerHTML=kv([['Provider',s.provider],['API in use',s.api.now+' (setting '+s.api.setting+')'],['Stream to provider',s.stream.now+' (setting '+s.stream.setting+')'],
-  ['Reasoning carried',pill(f.echoReasoning&&!L.noEcho,f.echoReasoning&&!L.noEcho?'on':'off'),1],['Live thinking',pill(f.thinkLive,f.thinkLive?'on':'off'),1],['Any model name',pill(f.passthrough,f.passthrough?'on':'off'),1],
-  ['think tags (DeepSeek style)',pill(f.inlineThink,f.inlineThink?'on':'off'),1],['Prompt cache key',pill(f.cacheKey&&!L.noCacheKey,f.cacheKey&&!L.noCacheKey?'on':'off'),1],
-  ['Model check',s.modelCheck],['Learned limits','max output '+(L.maxOutCap||'none')+', token param '+L.tokenParam+(L.noReasoning?', reasoning refused':'')+(L.noParallel?', no parallel flag':'')+(L.noIncModels.length?', no encrypted reasoning: '+L.noIncModels.join(','):'')],['Last error',s.lastError||'none']]);
- $('cost').innerHTML=table(['Model','Requests','Input tokens','Cached input','Output tokens','Est. USD'],s.cost.map(function(c){
-  var cache=c.cacheUnreported?(c.cacheUnreported===c.reqs?'unreported':tokens.format(c.cached)+' reported'):tokens.format(c.cached);
-  return [esc(c.model),c.reqs,tokens.format(c.in),cache,tokens.format(c.out),c.priced?usd.format(c.usd):'no rate'];
- }));
- $('chats').innerHTML=table(['chat','model','running','requests','idle','folder'],s.chats.map(function(c){return ['#'+c.n,esc(c.model),c.run,c.reqs,c.idle+'s','<span class="mut">'+esc(c.cwd)+'</span>']}));
- var lg=$('log'),stick=lg.scrollTop+lg.clientHeight>=lg.scrollHeight-30;
- lg.innerHTML=s.log.map(function(l){var m=/^\s*\d\d:\d\d:\d\d\s+(\w+)/.exec(l);return '<div class="'+(m?m[1]:'')+'">'+esc(l)+'</div>'}).join('');if(stick)lg.scrollTop=lg.scrollHeight;
- $('snip').textContent=JSON.stringify(s.snippet,null,2);
+:root {
+  color-scheme: light;
+  --canvas: #f4f6fb;
+  --surface: #fff;
+  --ink: #1b2540;
+  --muted: #54627b;
+  --line: #dce2ed;
+  --accent: #3f50bd;
+  --tint: #eef0ff;
+  --success: #147355;
+  --warning: #86540d;
+  --danger: #ac3549;
+  --rail: #181f37;
+  --radius: 16px;
+  font: 14px/1.5 Inter, "Segoe UI", sans-serif;
 }
-async function load(){try{var r=await fetch('/api/state',{cache:'no-store'});render(await r.json())}catch(e){$('dot').className='dot bad';$('stat').textContent='proxy not reachable'}}
-async function cmd(t){$('out').textContent='…';try{var r=await fetch('/api/command',{method:'POST',headers:{'content-type':'application/json','x-proxy-ui':'1'},body:JSON.stringify({command:t})});var j=await r.json();$('out').textContent=j.output||j.error||''}catch(e){$('out').textContent='failed: '+e.message}load()}
-function copySnip(){navigator.clipboard&&navigator.clipboard.writeText($('snip').textContent)}
-load();setInterval(load,2000);
-</script></body></html>
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { margin: 0; background: var(--canvas); color: var(--ink); }
+a { color: var(--accent); }
+button, select { font: inherit; color: inherit; }
+:focus-visible { outline: 3px solid #6878ec; outline-offset: 3px; }
+[hidden] { display: none !important; }
+.shell { display: grid; grid-template-columns: 214px minmax(0, 1fr); min-height: 100vh; }
+.rail {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  padding: 32px 18px 22px;
+  background: var(--rail);
+  color: #eff1ff;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding-inline: 5px;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.25;
+  text-decoration: none;
+  color: inherit;
+}
+.brand-mark {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border: 1px solid #9ba6ff;
+  border-radius: 11px;
+  background: #b4bcff;
+  color: var(--rail);
+  font-size: 23px;
+}
+.nav { display: grid; gap: 5px; margin-top: 42px; }
+.nav a {
+  display: block;
+  padding: 9px 12px;
+  border-radius: 8px;
+  color: #cad1e8;
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.nav a:hover, .nav a[aria-current] { background: #30395a; color: #fff; }
+.nav a[aria-current] { box-shadow: inset 3px 0 #a4adff; }
+.rail-meta { margin: auto 5px 0; padding-top: 14px; border-top: 1px solid #424a65; color: #bbc4dd; font-size: 12px; }
+.rail-meta strong { color: #f3f5ff; }
+main { width: min(100%, 1440px); margin-inline: auto; padding: 31px clamp(18px, 3vw, 48px) 56px; }
+section[id] { scroll-margin-top: 24px; }
+main > section + section { margin-top: 35px; }
+.masthead, .section-heading, .panel-top, .context-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.masthead { margin-bottom: 21px; }
+h1, h2, h3, p { margin: 0; }
+h1 { font-size: clamp(29px, 3.15vw, 42px); line-height: 1.1; letter-spacing: -.04em; }
+h2 { font-size: 23px; line-height: 1.25; letter-spacing: -.025em; }
+h3 { font-size: 16px; line-height: 1.3; letter-spacing: -.014em; }
+.subtitle { margin-top: 6px; color: var(--muted); }
+.status-line { display: grid; justify-items: end; gap: 5px; }
+.status, .badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 9px;
+  border-radius: 99px;
+  background: var(--tint);
+  color: #383fa0;
+  font-size: 12px;
+  font-weight: 600;
+}
+.status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+[data-tone="good"] { background: #e5f7ed; color: var(--success); }
+[data-tone="warn"] { background: #fff3dd; color: var(--warning); }
+[data-tone="bad"] { background: #fdebf0; color: var(--danger); }
+small, .note { color: var(--muted); font-size: 12px; }
+.section-heading { margin-bottom: 13px; }
+.panel, .metric {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: 0 2px 5px #1b254008;
+}
+.panel { padding: 19px 20px; }
+.panel + .panel, .group + .panel { margin-top: 12px; }
+.panel-top { margin-bottom: 15px; }
+.panel .note { margin-top: 11px; }
+.metrics {
+  display: grid;
+  grid-template-columns: minmax(0, 1.42fr) repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.metric { display: flex; flex-direction: column; align-items: flex-start; min-height: 134px; padding: 17px; }
+.metric h2 { font-size: 13px; font-weight: 650; letter-spacing: 0; }
+.metric-value {
+  margin: 8px 0 6px;
+  font-size: clamp(23px, 2.65vw, 34px);
+  font-weight: 700;
+  line-height: 1.07;
+  letter-spacing: -.045em;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.metric small { margin-top: auto; }
+.spend { background: linear-gradient(126deg, #243477, #433b94); border-color: transparent; color: #fff; }
+.spend small, .spend .currency { color: #e1e5ff; }
+.spend .metric-value { font-size: clamp(29px, 3.4vw, 42px); }
+.currency { font-size: 11px; font-weight: 600; letter-spacing: .02em; }
+.group { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.group > .panel { margin: 0; }
+.context-line { font-size: 13px; }
+progress { display: block; width: 100%; height: 8px; margin: 8px 0 14px; border: 0; border-radius: 8px; overflow: hidden; background: #e8ecf7; color: var(--accent); }
+progress::-webkit-progress-bar { background: #e8ecf7; }
+progress::-webkit-progress-value { background: var(--accent); border-radius: 8px; }
+progress::-moz-progress-bar { background: var(--accent); }
+.facts { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); gap: 7px 14px; margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; }
+kbd, code, pre { font-family: "Cascadia Mono", Consolas, monospace; }
+kbd, p code { padding: 1px 4px; border-radius: 4px; background: var(--tint); color: #37428d; }
+.table-scroll { overflow: auto; border: 1px solid var(--line); border-radius: 10px; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+th, td { padding: 10px 12px; text-align: left; vertical-align: middle; border-bottom: 1px solid var(--line); }
+th { background: #f4f6fc; color: #42516d; font-size: 12px; font-weight: 650; white-space: nowrap; }
+tbody tr:last-child td { border-bottom: 0; }
+tbody tr:hover { background: #fafbfe; }
+tbody .numeric, th.numeric { text-align: right; white-space: nowrap; }
+.cell-detail { display: block; margin-top: 2px; color: var(--muted); font-size: 11px; }
+.project-path { display: block; min-width: 130px; max-width: 305px; overflow-wrap: anywhere; color: var(--muted); }
+.empty { padding: 19px 12px; color: var(--muted); font-size: 13px; }
+details summary { cursor: pointer; font-weight: 650; }
+details.panel[open] > summary, .setup-details[open] > summary { margin-bottom: 13px; }
+.pricing { margin-top: 15px; }
+.pricing[open] { padding-top: 12px; border-top: 1px solid var(--line); }
+.pricing[open] summary { margin-bottom: 10px; }
+.log-actions { display: flex; align-items: center; justify-content: flex-end; margin-bottom: 8px; font-size: 12px; }
+.log-actions label { display: flex; align-items: center; gap: 6px; }
+pre { margin: 0; padding: 13px; border: 1px solid var(--line); border-radius: 9px; background: #f5f7fc; font-size: 12px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+#log { max-height: 285px; min-height: 75px; background: #181f37; border-color: transparent; color: #e3e9f8; }
+.log-OK { color: #94e6c6; }
+.log-FAIL, .log-CANCEL { color: #ffadb7; }
+.log-WARN, .log-WAIT { color: #ffd192; }
+.log-INFO { color: #b8c6ff; }
+fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.setting, .command-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 5px 12px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--line);
+}
+.setting:first-child, .command-row:first-child { padding-top: 0; }
+.setting:last-child, .command-row:last-child { padding-bottom: 0; border: 0; }
+.setting-name { display: block; font-size: 13px; font-weight: 650; }
+.setting small, .command-row small { display: block; margin-top: 2px; }
+button, select {
+  min-height: 34px;
+  padding: 5px 10px;
+  border: 1px solid #c8d1e4;
+  border-radius: 7px;
+  background: #fff;
+  font-size: 12px;
+  font-weight: 600;
+}
+select { min-width: 106px; }
+button { cursor: pointer; }
+button:hover:enabled, select:hover:enabled { border-color: var(--accent); background: #f6f7ff; }
+button:disabled, select:disabled { opacity: .55; cursor: default; }
+button.primary { border-color: var(--accent); background: var(--accent); color: #fff; }
+button.primary:hover:enabled { background: #33429f; }
+button.danger { color: var(--danger); }
+.actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.action-group + .action-group { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.action-group .note { margin: 0 0 8px; }
+.command-result { margin-top: 12px; }
+.command-result .note { margin: 0 0 7px; }
+.command-result pre, .setup-details pre { max-height: 270px; }
+.inline-result { display: block; min-height: 1.5em; margin-top: 8px; color: var(--muted); font-size: 12px; }
+.inline-result:empty { display: none; }
+.command-row code { display: block; font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+.setup-details { margin-top: 14px; padding-top: 13px; border-top: 1px solid var(--line); }
+.setup-details button { margin-top: 9px; }
+@media (max-width: 1120px) {
+  .shell { grid-template-columns: 174px minmax(0, 1fr); }
+  .rail { padding-inline: 12px; }
+  .metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (max-width: 900px) {
+  .shell { display: block; }
+  .rail { z-index: 2; height: auto; padding: 11px 16px 8px; }
+  .brand { padding-inline: 0; }
+  .brand-mark { width: 27px; height: 27px; border-radius: 7px; font-size: 17px; }
+  .nav { display: flex; gap: 3px; margin-top: 7px; overflow-x: auto; }
+  .nav a { flex: 0 0 auto; padding: 6px 9px; }
+  .nav a[aria-current] { box-shadow: none; }
+  .rail-meta { display: none; }
+  section[id] { scroll-margin-top: 92px; }
+}
+@media (max-width: 650px) {
+  main { padding: 21px 14px 36px; }
+  .group, .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .group { grid-template-columns: minmax(0, 1fr); }
+  .metric { padding: 13px; min-height: 112px; }
+  .panel { padding: 15px; }
+  .masthead { align-items: start; }
+  .status-line { justify-items: start; }
+  h2 { font-size: 21px; }
+}
+@media (max-width: 390px) {
+  .rail { padding-inline: 12px; }
+  .nav a { padding-inline: 7px; font-size: 12px; }
+  .metric-value { font-size: 23px; }
+  .spend .metric-value { font-size: 28px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="rail">
+    <a class="brand" href="#overview"><span class="brand-mark" aria-hidden="true">⇄</span>Claude Code Proxy</a>
+    <nav class="nav" aria-label="Dashboard">
+      <a href="#overview" aria-current="location">Overview</a>
+      <a href="#usage">Usage</a>
+      <a href="#activity">Activity</a>
+      <a href="#controls">Controls</a>
+      <a href="#setup">Setup</a>
+    </nav>
+    <p class="rail-meta">Local proxy <strong id="version"></strong><br><span id="uptime">Connecting…</span></p>
+  </aside>
+  <main>
+    <section id="overview" aria-labelledby="overview-heading">
+      <header class="masthead">
+        <div>
+          <h1 id="overview-heading">Proxy overview</h1>
+          <p class="subtitle" id="headline-model">Connecting to the local proxy…</p>
+        </div>
+        <div class="status-line">
+          <span class="status" id="connection" role="status">Connecting</span>
+          <small id="updated"></small>
+        </div>
+      </header>
+      <div class="metrics" aria-label="Proxy totals">
+        <article class="metric spend">
+          <h2>Estimated spend <span class="currency">USD</span></h2>
+          <p class="metric-value" id="spend-value">—</p>
+          <small id="spend-coverage">Waiting for usage</small>
+        </article>
+        <article class="metric">
+          <h2>Input tokens</h2>
+          <p class="metric-value" id="input-value">—</p>
+          <small id="output-value">Includes cached input</small>
+        </article>
+        <article class="metric">
+          <h2>Cache share</h2>
+          <p class="metric-value" id="cache-value">—</p>
+          <small id="cache-detail">Waiting for usage</small>
+        </article>
+        <article class="metric">
+          <h2>Active requests</h2>
+          <p class="metric-value" id="active-value">—</p>
+          <small id="request-detail">Waiting for the proxy</small>
+        </article>
+      </div>
+      <div class="group">
+        <article class="panel">
+          <div class="panel-top"><h3>Context &amp; compaction</h3><span class="badge" id="compact-badge">Waiting for a chat</span></div>
+          <div class="context-line"><strong id="context-value">No context reported</strong><small id="context-chat"></small></div>
+          <progress id="context-progress" aria-label="Last chat context relative to the default cap" value="0" max="100"></progress>
+          <dl class="facts" id="compact-facts"></dl>
+          <p class="note">The launcher applies the default cap. Run <code>/compact</code> in Claude Code to summarize the current chat.</p>
+        </article>
+        <article class="panel">
+          <div class="panel-top"><h3>Reasoning delivery</h3><span class="badge" id="reasoning-badge">Waiting for a reply</span></div>
+          <dl class="facts" id="reasoning-facts"></dl>
+          <p class="note">Toggle the verbose transcript in Claude Code with <kbd>Ctrl+O</kbd> to reveal provider-supplied thinking summaries.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="usage" aria-labelledby="usage-heading">
+      <div class="section-heading">
+        <h2 id="usage-heading">Spend &amp; token usage</h2>
+        <small>Since proxy start or last usage reset</small>
+      </div>
+      <article class="panel">
+        <div id="model-usage" class="table-scroll" tabindex="0" aria-label="Usage by model"><p class="empty">Waiting for the proxy.</p></div>
+        <p class="note" id="usage-note">Input totals include cached tokens.</p>
+        <details class="pricing">
+          <summary>Pricing details</summary>
+          <div id="price-rates" class="table-scroll" tabindex="0" aria-label="Configured prices"></div>
+          <p class="note">Rates are USD per million tokens. To set account-specific rates, edit <code>prices</code> in the proxy config and select Reload config. Set <code>cache</code> to the fraction of the input rate charged for a cached token. New requests use the updated rates.</p>
+          <p class="note" id="provider-pricing" hidden><a href="https://agentrouter.org/api/pricing">AgentRouter public rates</a> · <a href="https://agentrouter.org/console/log">AgentRouter billing history</a></p>
+        </details>
+      </article>
+    </section>
+
+    <section id="activity" aria-labelledby="activity-heading">
+      <div class="section-heading"><h2 id="activity-heading">Request activity</h2></div>
+      <article class="panel">
+        <div class="panel-top"><h3 id="running-heading">Requests in flight</h3><span class="badge" id="queue-badge">0 queued</span></div>
+        <div id="running" class="table-scroll" tabindex="0" aria-labelledby="running-heading"><p class="empty">Waiting for the proxy.</p></div>
+        <p class="inline-result" id="request-result" role="status"></p>
+      </article>
+      <article class="panel">
+        <div class="panel-top"><h3 id="recent-heading">Recent reported requests</h3></div>
+        <div id="recent" class="table-scroll" tabindex="0" aria-labelledby="recent-heading"><p class="empty">Waiting for the proxy.</p></div>
+      </article>
+      <details class="panel">
+        <summary>Claude Code chats</summary>
+        <div id="chats" class="table-scroll" tabindex="0" aria-label="Claude Code chats"></div>
+      </details>
+      <details class="panel" id="live-log">
+        <summary>Live proxy log</summary>
+        <div class="log-actions"><label><input type="checkbox" id="follow-log" checked>Follow new lines</label></div>
+        <pre id="log" tabindex="0" aria-label="Live proxy log">Waiting for the proxy.</pre>
+      </details>
+    </section>
+
+    <section id="controls" aria-labelledby="controls-heading">
+      <div class="section-heading"><h2 id="controls-heading">Proxy controls</h2></div>
+      <div class="group">
+        <article class="panel">
+          <div class="panel-top"><h3>Runtime settings</h3></div>
+          <fieldset id="runtime" disabled aria-label="Runtime settings">
+            <label class="setting"><span><span class="setting-name">Provider streaming</span><small>Auto can fall back to a single reply.</small></span>
+              <select id="stream-mode" data-setting="stream"><option value="auto">Auto</option><option value="on">On</option><option value="off">Off</option></select>
+            </label>
+            <label class="setting"><span><span class="setting-name">Thinking blocks</span><small>Auto follows the Claude Code request.</small></span>
+              <select id="thinking-mode" data-setting="thinking"><option value="auto">Auto</option><option value="on">On</option><option value="off">Off</option></select>
+            </label>
+            <label class="setting"><span><span class="setting-name">Reasoning effort</span><small id="effort-cap">Controls the effort sent upstream.</small></span>
+              <select id="effort-mode" data-setting="effort"><option value="auto">Auto</option><option value="client">Client</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="off">Off</option></select>
+            </label>
+          </fieldset>
+          <p class="note">Runtime changes apply to new requests and last until reload or restart.</p>
+          <p id="setting-result" class="inline-result" role="status"></p>
+        </article>
+        <article class="panel">
+          <div class="panel-top"><h3>Diagnostics</h3></div>
+          <fieldset id="diagnostics" disabled aria-label="Diagnostics">
+            <div class="action-group">
+              <div class="actions">
+                <button type="button" data-command="status">Check status</button>
+                <button type="button" data-command="models">List models</button>
+                <button type="button" data-command="refresh">Reload config</button>
+              </div>
+            </div>
+            <div class="action-group">
+              <p class="note">A provider test sends a short request using your account.</p>
+              <div class="actions"><button type="button" class="primary" data-command="doctor">Test provider</button></div>
+            </div>
+            <div class="action-group">
+              <div class="actions">
+                <button type="button" data-command="cost">Usage report</button>
+                <button type="button" class="danger" data-command="cost reset">Reset local usage</button>
+              </div>
+            </div>
+          </fieldset>
+        </article>
+      </div>
+      <div class="panel command-result" id="command-panel" hidden>
+        <p class="note" id="command-status" role="status"></p>
+        <pre id="command-output" tabindex="0" aria-label="Command output" hidden></pre>
+      </div>
+      <details class="panel">
+        <summary>Provider and routing details</summary>
+        <dl class="facts" id="routing"></dl>
+      </details>
+    </section>
+
+    <section id="setup" aria-labelledby="setup-heading">
+      <div class="section-heading"><h2 id="setup-heading">Connect Claude Code</h2></div>
+      <div class="group">
+        <article class="panel">
+          <div class="panel-top"><h3>Launch &amp; connect</h3></div>
+          <div class="command-row">
+            <span><code id="cli-launch">claude-proxy claude</code><small>Launch from your project folder with the proxy and its compaction settings.</small></span>
+            <button type="button" data-copy="cli-launch" aria-label="Copy Claude Code launch command">Copy</button>
+          </div>
+          <div class="command-row">
+            <span><code id="cli-settings">claude-proxy settings</code><small>Configure the plain <code>claude</code> command. Restart Claude Code to apply the settings.</small></span>
+            <button type="button" data-copy="cli-settings" aria-label="Copy settings command">Copy</button>
+          </div>
+          <details class="setup-details">
+            <summary>Claude Code settings JSON</summary>
+            <pre id="snippet" tabindex="0">Waiting for the proxy.</pre>
+            <button type="button" id="copy-settings" data-copy="snippet" disabled>Copy JSON</button>
+          </details>
+        </article>
+        <article class="panel">
+          <div class="panel-top"><h3>Manage the server</h3></div>
+          <div class="command-row">
+            <span><code id="cli-start">claude-proxy start --no-prompt --here</code><small>Start in this terminal. Press <kbd>Ctrl+C</kbd> here to stop it.</small></span>
+            <button type="button" data-copy="cli-start" aria-label="Copy server start command">Copy</button>
+          </div>
+          <div class="command-row">
+            <span><code id="cli-status">claude-proxy status</code><small>Check the proxy from another terminal.</small></span>
+            <button type="button" data-copy="cli-status" aria-label="Copy server status command">Copy</button>
+          </div>
+          <div class="command-row">
+            <span><code id="cli-stop">claude-proxy stop</code><small>Stop a foreground or background proxy from another terminal.</small></span>
+            <button type="button" data-copy="cli-stop" aria-label="Copy server stop command">Copy</button>
+          </div>
+        </article>
+      </div>
+      <p class="inline-result" id="copy-status" role="status"></p>
+    </section>
+  </main>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+const count = new Intl.NumberFormat('en-US');
+const currency = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 });
+const esc = (value) => String(value ?? '—').replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[ch]);
+const formatTokens = (value) => value == null ? '—' : count.format(value);
+const activeCancels = new Set();
+let connected = false;
+let commandPending = false;
+let pendingState;
+let lastUpdate = '';
+let settings = {};
+
+function setText(id, value) {
+  const element = $(id);
+  const label = String(value);
+  if (element.textContent !== label) element.textContent = label;
+}
+
+function setBadge(id, label, tone = '') {
+  setText(id, label);
+  $(id).dataset.tone = tone;
+}
+
+function setMarkup(id, markup) {
+  const element = $(id);
+  if (element.renderedMarkup === markup) return;
+  element.renderedMarkup = markup;
+  const focusId = element.contains(document.activeElement) ? document.activeElement.id : '';
+  element.innerHTML = markup;
+  if (focusId) $(focusId)?.focus({ preventScroll: true });
+}
+
+function facts(id, rows) {
+  setMarkup(id, rows.map(([label, value]) => '<dt>' + esc(label) + '</dt><dd>' + esc(value) + '</dd>').join(''));
+}
+
+function table(id, columns, rows, empty) {
+  if (!rows.length) {
+    setMarkup(id, '<p class="empty">' + esc(empty) + '</p>');
+    return;
+  }
+  const heads = columns.map(([label, align]) => '<th scope="col"' + (align ? ' class="numeric"' : '') + '>' + esc(label) + '</th>').join('');
+  const body = rows.map((row) => '<tr>' + row.map((cell, index) => '<td' + (columns[index][1] ? ' class="numeric"' : '') + '>' + cell + '</td>').join('') + '</tr>').join('');
+  setMarkup(id, '<table><thead><tr>' + heads + '</tr></thead><tbody>' + body + '</tbody></table>');
+}
+
+function costCell(known, complete) {
+  if (known == null) return '—';
+  return currency.format(known) + (complete ? '' : '<span class="cell-detail">Partial</span>');
+}
+
+function renderUsage(state) {
+  const usage = state.cost.reduce((sum, row) => {
+    sum.input += row.in;
+    sum.output += row.out;
+    sum.cached += row.cached;
+    sum.reported += row.reqs;
+    sum.priced += row.pricedReqs;
+    sum.cacheUnreported += row.cacheUnreported;
+    if (row.knownUsd != null) sum.amount = (sum.amount ?? 0) + row.knownUsd;
+    return sum;
+  }, { input: 0, output: 0, cached: 0, reported: 0, priced: 0, cacheUnreported: 0, amount: null });
+  const total = usage.reported + state.usageUnreported;
+  const rateMissing = state.cost.some((row) => row.pricingNote === 'cache rate unavailable');
+  const complete = usage.priced === total;
+  setText('spend-value', usage.amount == null ? (total ? '—' : currency.format(0)) : currency.format(usage.amount));
+  let coverage = 'Waiting for reported usage';
+  if (total && usage.amount == null) coverage = 'Usage or model rates missing';
+  if (usage.amount != null) {
+    coverage = complete ? 'All ' + count.format(total) + ' requests priced'
+      : rateMissing ? 'Partial · cached-input rate missing' : 'Partial · pricing or usage missing';
+  }
+  setText('spend-coverage', coverage);
+  setText('input-value', formatTokens(usage.input));
+  setText('output-value', formatTokens(usage.output) + ' output tokens');
+  const cacheKnown = !usage.cacheUnreported && !state.usageUnreported;
+  setText('cache-value', cacheKnown && usage.input ? Math.round(100 * usage.cached / usage.input) + '%' : '—');
+  setText('cache-detail', cacheKnown ? formatTokens(usage.cached) + ' cached tokens' : 'Cache breakdown incomplete');
+  table('model-usage', [['Model'], ['Requests', 1], ['Input', 1], ['Cached input', 1], ['Output', 1], ['Est. USD', 1], ['Pricing coverage']], state.cost.map((row) => [
+    esc(row.model), formatTokens(row.reqs), formatTokens(row.in),
+    row.cacheUnreported === row.reqs ? 'Unreported' : formatTokens(row.cached) + (row.cacheUnreported ? '<span class="cell-detail">Reported</span>' : ''),
+    formatTokens(row.out), costCell(row.knownUsd, row.pricedReqs === row.reqs),
+    formatTokens(row.pricedReqs) + ' of ' + formatTokens(row.reqs) + ' fully priced' + (row.pricingNote ? '<span class="cell-detail">' + esc(row.pricingNote) + '</span>' : ''),
+  ]), 'Usage will appear after the provider reports a completed request.');
+  const missing = state.usageUnreported ? count.format(state.usageUnreported) + ' requests have missing usage. ' : '';
+  setText('usage-note', (total && !complete ? 'Partial estimates include charges with known token counts and rates. ' : '') +
+    missing + 'Input includes cached tokens. Your provider records billed credits.');
+  table('price-rates', [['Model'], ['Input', 1], ['Cached input', 1], ['Output', 1]], Object.entries(state.prices).map(([model, rate]) => [
+    esc(model), currency.format(rate.in), rate.cache == null ? 'Rate missing' : currency.format(rate.in * rate.cache), currency.format(rate.out),
+  ]), 'No model rates configured.');
+  $('provider-pricing').hidden = new URL(state.provider).hostname !== 'agentrouter.org';
+}
+
+function renderConversation(state) {
+  const cp = state.compaction;
+  const chat = state.chats.filter((item) => item.context).sort((a, b) => a.idle - b.idle)[0];
+  const context = chat?.context;
+  const phase = cp.active ? 'Compacting' : cp.last?.completed ? 'Summary delivered' : cp.last ? 'Last compaction incomplete' : 'No compaction yet';
+  setBadge('compact-badge', phase, cp.active ? 'warn' : cp.last?.completed ? 'good' : '');
+  setText('context-value', context ? (context.reported ? '' : '~') + formatTokens(context.input) + ' tokens' : 'No context reported');
+  setText('context-chat', chat ? 'Last input · Chat #' + chat.n : '');
+  $('context-progress').max = cp.window;
+  $('context-progress').value = context?.input ?? 0;
+  facts('compact-facts', [
+    ['Default client cap', formatTokens(cp.window) + ' tokens'],
+    ['Upstream context limit', formatTokens(cp.contextWindow) + ' tokens'],
+    ['Summaries delivered', cp.completed + ' of ' + cp.requests + ' requested'],
+  ]);
+
+  const reason = state.lastReasoning;
+  if (!reason) {
+    setBadge('reasoning-badge', 'Waiting for a reply');
+    facts('reasoning-facts', []);
+    return;
+  }
+  setBadge('reasoning-badge', reason.chars ? 'Summary delivered' : 'No summary received', reason.chars ? 'good' : 'warn');
+  facts('reasoning-facts', [
+    ['Latest request', '#' + reason.request + ' · ' + reason.model],
+    ['Effort sent', reason.effort || 'Provider default'],
+    ['Summary requested', reason.api === 'responses' ? reason.requested || 'None' : 'Provider-specific'],
+    ['Reasoning tokens', reason.tokens == null ? 'Unreported' : count.format(reason.tokens)],
+    ['Thinking text sent', reason.chars ? count.format(reason.chars) + ' characters' : 'None'],
+  ]);
+}
+
+function renderActivity(state) {
+  setText('active-value', formatTokens(state.running.length));
+  setText('request-detail', formatTokens(state.totals.ok) + ' completed · ' + formatTokens(state.totals.fail) + ' failed');
+  setBadge('queue-badge', formatTokens(state.waiting) + ' queued', state.waiting ? 'warn' : '');
+  table('running', [['Request'], ['Chat'], ['Model'], ['Est. input', 1], ['Elapsed', 1], ['Status'], ['Action']], state.running.map((req) => [
+    '#' + req.id, req.chat ? '#' + req.chat : '—', esc(req.model), '~' + formatTokens(req.est), req.secs + 's',
+    esc((req.compact ? 'Compacting · ' : '') + req.phase),
+    '<button type="button" class="danger" id="cancel-' + req.id + '" data-cancel="' + req.id + '"' +
+      (activeCancels.has(req.id) ? ' disabled' : '') + '>Cancel</button>',
+  ]), 'No requests in flight.');
+  table('recent', [['Request'], ['Model'], ['Input', 1], ['Cached', 1], ['Output', 1], ['Est. USD', 1]], state.recent.slice(0, 8).map((req) => [
+    '#' + req.request + '<span class="cell-detail">' + esc(req.t) + ' · Chat #' + req.chat + '</span>',
+    esc(req.model), formatTokens(req.in), formatTokens(req.cached), formatTokens(req.out), costCell(req.knownUsd, req.usd != null),
+  ]), 'No completed requests with reported usage yet.');
+  table('chats', [['Chat'], ['Model'], ['Last input', 1], ['Last compaction'], ['Active', 1], ['Requests', 1], ['Folder']], state.chats.map((chat) => [
+    '#' + chat.n, esc(chat.model), chat.context ? (chat.context.reported ? '' : '~') + formatTokens(chat.context.input) : '—',
+    chat.lastCompact ? chat.lastCompact.completed ? 'Summary delivered' : 'Incomplete' : '—',
+    formatTokens(chat.run), formatTokens(chat.reqs), '<span class="project-path">' + esc(chat.cwd || '—') + '</span>',
+  ]), 'No Claude Code chats yet.');
+  const tags = ['OK', 'INFO', 'WARN', 'WAIT', 'FAIL', 'CANCEL'];
+  setMarkup('log', state.log.map((line) => {
+    const tag = /^\s*\d\d:\d\d:\d\d\s+(\w+)/.exec(line)?.[1];
+    const tone = tags.includes(tag) ? ' class="log-' + tag + '"' : '';
+    return '<span' + tone + '>' + esc(line) + '</span>';
+  }).join('\n') || 'No log lines yet.');
+  followLog();
+}
+
+function followLog() {
+  if ($('live-log').open && $('follow-log').checked) $('log').scrollTop = $('log').scrollHeight;
+}
+
+function renderControls(state) {
+  settings = { stream: state.stream.setting, thinking: state.thinking, effort: state.effort };
+  for (const [name, value] of Object.entries(settings)) {
+    const control = $(name + '-mode');
+    if (!control.disabled && control.value !== value) control.value = value;
+  }
+  setText('effort-cap', 'Maximum effort is ' + state.maxEffort + '.');
+  facts('routing', [
+    ['Provider endpoint', state.provider],
+    ['API', state.api.now + ' · ' + state.api.setting + ' mode'],
+    ['Streaming', state.stream.now + ' · ' + state.stream.setting + ' mode'],
+    ['Main model', state.model],
+    ['Sol / Astra', state.aliases.sol + ' / ' + state.aliases.astra],
+    ['Claude slots', Object.entries(state.slots).map(([slot, model]) => slot + ' → ' + model).join(' · ')],
+    ['Advertised models', state.models.join(', ') || 'None'],
+    ['Fallback models', state.fallbacks.join(', ') || 'None'],
+    ['Encrypted continuation', state.features.echoReasoning && !state.learned.noEcho ? 'Enabled' : 'Off'],
+    ['Provider model check', state.modelCheck],
+    ['Last provider error', state.lastError || 'None'],
+  ]);
+  setText('snippet', JSON.stringify(state.snippet, null, 2));
+}
+
+function render(state) {
+  connected = true;
+  $('runtime').disabled = false;
+  $('diagnostics').disabled = commandPending;
+  $('copy-settings').disabled = false;
+  lastUpdate = new Date().toLocaleTimeString();
+  const cooling = state.pauseSec > 0;
+  const errored = state.lastError && state.totals.fail > 0 && !state.totals.ok;
+  setBadge('connection', cooling ? 'Provider cooldown · ' + state.pauseSec + 's' : errored ? 'Provider error' : 'Proxy online',
+    cooling ? 'warn' : errored ? 'bad' : 'good');
+  setText('updated', 'Updated ' + lastUpdate);
+  setText('version', 'v' + state.version);
+  setText('uptime', 'Up ' + count.format(state.upMin) + ' min');
+  setText('headline-model', state.model + ' · ' + (state.api.now === 'responses' ? 'Responses API' : 'Chat Completions API') + ' · v' + state.version);
+  renderUsage(state);
+  renderConversation(state);
+  renderActivity(state);
+  renderControls(state);
+}
+
+async function fetchState() {
+  try {
+    const response = await fetch('/api/state', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    render(await response.json());
+  } catch (error) {
+    connected = false;
+    $('runtime').disabled = true;
+    $('diagnostics').disabled = true;
+    document.querySelectorAll('[data-cancel]').forEach((button) => { button.disabled = true; });
+    $('running').renderedMarkup = null;
+    setBadge('connection', 'Dashboard disconnected', 'bad');
+    setText('updated', lastUpdate ? 'Last update ' + lastUpdate : 'Retrying automatically');
+    if (!lastUpdate) setText('headline-model', 'Waiting for the local proxy.');
+  }
+}
+
+function load() {
+  pendingState ??= fetchState().finally(() => { pendingState = null; });
+  return pendingState;
+}
+
+async function sendCommand(command) {
+  const response = await fetch('/api/command', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-proxy-ui': '1' },
+    body: JSON.stringify({ command }),
+    signal: AbortSignal.timeout(command === 'doctor' ? 125000 : 15000),
+  });
+  const result = await response.json();
+  if (!response.ok || result.error) throw new Error(result.error || 'HTTP ' + response.status);
+  return result.output || 'No output returned.';
+}
+
+async function runDiagnostic(button) {
+  if (!connected || commandPending) return;
+  const command = button.dataset.command;
+  if (command === 'cost reset' && !window.confirm('Reset the usage counters for this proxy run?')) return;
+  commandPending = true;
+  $('diagnostics').disabled = true;
+  $('command-panel').hidden = false;
+  $('command-output').hidden = true;
+  const label = button.textContent;
+  setText('command-status', label + ' is running…');
+  try {
+    const output = await sendCommand(command);
+    setText('command-output', output);
+    $('command-output').hidden = false;
+    setText('command-status', label + ' · result below');
+  } catch (error) {
+    setText('command-status', label + ' failed · ' + error.message);
+  } finally {
+    commandPending = false;
+    $('diagnostics').disabled = !connected;
+    await load();
+  }
+}
+
+async function changeSetting(select) {
+  const name = select.dataset.setting;
+  if (!connected) return;
+  select.disabled = true;
+  setText('setting-result', 'Applying ' + name + '…');
+  try {
+    setText('setting-result', await sendCommand(name + ' ' + select.value));
+  } catch (error) {
+    setText('setting-result', 'Could not update ' + name + ' · ' + error.message);
+  } finally {
+    select.disabled = false;
+    select.value = settings[name];
+    await load();
+  }
+}
+
+async function cancelRequest(button) {
+  const id = Number(button.dataset.cancel);
+  if (!connected || activeCancels.has(id)) return;
+  activeCancels.add(id);
+  button.disabled = true;
+  setText('request-result', 'Cancelling request #' + id + '…');
+  try {
+    setText('request-result', await sendCommand('cancel ' + id));
+  } catch (error) {
+    setText('request-result', 'Could not cancel #' + id + ' · ' + error.message);
+  } finally {
+    activeCancels.delete(id);
+    if ($('cancel-' + id)) $('cancel-' + id).disabled = !connected;
+    await load();
+  }
+}
+
+async function copyCommand(button) {
+  const target = $(button.dataset.copy);
+  try {
+    await navigator.clipboard.writeText(target.textContent);
+    setText('copy-status', 'Copied to clipboard.');
+    button.dataset.copyLabel ??= button.textContent;
+    button.textContent = 'Copied';
+    clearTimeout(button.copyTimer);
+    button.copyTimer = setTimeout(() => { button.textContent = button.dataset.copyLabel; }, 1400);
+  } catch (error) {
+    const range = document.createRange();
+    range.selectNodeContents(target);
+    const selected = window.getSelection();
+    selected.removeAllRanges();
+    selected.addRange(range);
+    setText('copy-status', 'Press Ctrl+C to copy the selected text.');
+  }
+}
+
+function selectNav() {
+  const current = window.location.hash || '#overview';
+  document.querySelectorAll('.nav a').forEach((link) => {
+    if (link.hash === current) link.setAttribute('aria-current', 'location');
+    else link.removeAttribute('aria-current');
+  });
+}
+
+document.addEventListener('click', (event) => {
+  const button = event.target.closest('button');
+  if (!button || button.disabled) return;
+  if (button.dataset.command) runDiagnostic(button);
+  if (button.dataset.cancel) cancelRequest(button);
+  if (button.dataset.copy) copyCommand(button);
+});
+$('runtime').addEventListener('change', (event) => changeSetting(event.target));
+$('live-log').addEventListener('toggle', followLog);
+$('follow-log').addEventListener('change', followLog);
+window.addEventListener('hashchange', selectNav);
+selectNav();
+
+async function poll() {
+  await load();
+  setTimeout(poll, 2000);
+}
+poll();
+</script>
+</body>
+</html>

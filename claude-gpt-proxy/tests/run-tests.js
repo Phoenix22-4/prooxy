@@ -1,5 +1,5 @@
 'use strict';
-// node tests\run-tests.js   - starts a fake provider and the proxy on spare ports, then checks the v5.0 behaviour. No internet needed.
+// node tests\run-tests.js starts a fake provider and the proxy on spare ports. No internet needed.
 const http = require('http'), path = require('path'), fs = require('fs'), os = require('os'), { spawn, spawnSync } = require('child_process');
 const { server: mock, state, LONG } = require('./mock-provider');
 let pass = 0, fail = 0;
@@ -35,7 +35,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const starts = ev.filter((e) => e.type === 'content_block_start').map((e) => e.content_block.type);
   ok(starts[0] === 'thinking' && starts.includes('tool_use'), 'thinking block first, then tool_use', starts.join(','));
   const thinkDeltas = ev.filter((e) => e.delta && e.delta.type === 'thinking_delta');
-  ok(state.last.body.reasoning?.summary === 'auto', 'Responses requests a reasoning summary for a custom model');
+  ok(state.last.body.reasoning?.summary === 'detailed', 'Responses requests a detailed summary for a GPT model with thinking on');
   ok(thinkDeltas.length === 2 && thinkDeltas.map((e) => e.delta.thinking).join('') === LONG,
     'default thinking streams every provider delta without shortening it');
   const sigEv = ev.find((e) => e.delta && e.delta.type === 'signature_delta');
@@ -49,7 +49,9 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     'completed request log uses inclusive provider input, output and the cache-discounted estimate', usageLog.text);
   const measured = JSON.parse((await get(base, '/api/state')).text).cost.find((row) => row.model === 'gpt-test');
   ok(measured?.in === 120 && measured.cached === 100 && measured.out === 40 && measured.priced
-    && Math.abs(measured.usd - 0.00046) < 1e-10, 'dashboard uses the same reported counts and estimated spend');
+    && measured.pricedReqs === 1 && measured.reasoning === 28
+    && Math.abs(measured.usd - 0.00046) < 1e-10 && measured.knownUsd === measured.usd,
+    'dashboard uses the same reported counts and estimated spend');
 
   console.log('2. Responses: reasoning is sent back after the tool result');
   const second = msg({ messages: [{ role: 'user', content: 'read a.txt' }, { role: 'assistant', content: [{ type: 'thinking', thinking: 'x', signature: sig }, { type: 'tool_use', id: 'call_1', name: 'Read', input: { file_path: 'a.txt' } }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: 'hello' }] }], tool_choice: { type: 'auto', disable_parallel_tool_use: true } });
@@ -74,7 +76,19 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   ev = events(r.text); ok(ev.some((e) => e.content_block && e.content_block.type === 'tool_use'), 'tool call still delivered');
   B.p.kill();
 
-  console.log('4. Documents, stop sequences, non-stream client');
+  console.log('4. Final reasoning, documents, stop sequences, non-stream client');
+  for (const summaryDelivery of ['part', 'final']) {
+    state.mode = { summaryDelivery, noTool: true, rejectEffort: summaryDelivery === 'final' };
+    r = await post(base, '/v1/messages', msg({ model: summaryDelivery === 'final' ? 'gpt-summary' : 'gpt-6.2-sol' }));
+    ev = events(r.text);
+    const visible = ev.filter((e) => e.delta?.type === 'thinking_delta').map((e) => e.delta.thinking).join('');
+    const signed = ev.filter((e) => e.delta?.type === 'signature_delta').map((e) => e.delta.signature);
+    const lastReasoning = JSON.parse((await get(base, '/api/state')).text).lastReasoning;
+    ok(r.status === 200 && visible === LONG && signed.length === 1 && decode(signed[0]).r.length === 1
+      && lastReasoning.chars === LONG.length && lastReasoning.tokens === 28, `${summaryDelivery} summary is delivered once with continuation state`);
+    if (summaryDelivery === 'final') ok(!!state.last.body.reasoning?.summary && !state.last.body.reasoning?.effort,
+      'retry after rejected effort preserves the visible summary request');
+  }
   state.mode = {};
   await post(base, '/v1/messages', msg({ messages: [{ role: 'user', content: [{ type: 'document', title: 'spec', source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0x' } }, { type: 'text', text: 'summarise' }] }] }));
   const part = state.last.body.input[0].content[0];
@@ -84,8 +98,9 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   ev = events(r.text);
   const txt = ev.filter((e) => e.delta && e.delta.type === 'text_delta').map((e) => e.delta.text).join(''), md = ev.find((e) => e.type === 'message_delta');
   ok(txt === 'Hello world ' && md.delta.stop_reason === 'stop_sequence' && md.delta.stop_sequence === 'STOP', 'stop sequence cut the text and was reported', JSON.stringify(txt) + ' ' + JSON.stringify(md.delta));
-  ok(md.usage.input_tokens === 20 && md.usage.cache_read_input_tokens === 100 && md.usage.output_tokens === 40,
-    'Claude Code receives both cached and uncached input tokens for context tracking');
+  ok(md.usage.input_tokens === 20 && md.usage.cache_read_input_tokens === 100 && md.usage.output_tokens === 40
+    && md.usage.output_tokens_details?.thinking_tokens === 28,
+    'Claude Code receives cached and uncached input plus output and thinking counts');
   state.mode = { noTool: true };
   r = await post(base, '/v1/messages', msg({ stream: false }));
   let j = JSON.parse(r.text);
@@ -99,26 +114,32 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   r = await post(base, '/v1/messages', msg({ stream: false }));
   const unknownCache = await get(base, '/admin/logs?arg=1');
   ok(r.status === 200 && JSON.parse(r.text).usage.input_tokens === 120
-    && unknownCache.text.includes('input=120 tok output=40 tok') && unknownCache.text.includes('cache unreported  est. $0.00064'),
-    'JSON replies keep their actual counts and estimate full input price when the cache breakdown is absent', unknownCache.text);
+    && unknownCache.text.includes('input=120 tok output=40 tok') && unknownCache.text.includes('est. partial $0.0004 (cache usage unreported)'),
+    'JSON replies keep provider counts and price output when the cache breakdown is absent', unknownCache.text);
   state.mode = { singleReply: true };
   r = await post(base, '/v1/messages', msg({ stream: false, model: 'gpt-test-full-rate' }));
-  const fullRate = JSON.parse((await get(base, '/api/state')).text).cost.find((row) => row.model === 'gpt-test-full-rate');
-  ok(r.status === 200 && fullRate?.cached === 100 && Math.abs(fullRate.usd - 0.00128) < 1e-10,
-    'reported cached tokens use the full input rate when a cache price is unavailable');
+  const rateState = JSON.parse((await get(base, '/api/state')).text);
+  const fullRate = rateState.cost.find((row) => row.model === 'gpt-test-full-rate');
+  ok(r.status === 200 && fullRate?.cached === 100 && fullRate.usd === null && fullRate.pricedReqs === 0
+    && Math.abs(fullRate.knownUsd - 0.00088) < 1e-10 && fullRate.pricingNote === 'cache rate unavailable'
+    && rateState.recent[0].knownUsd === fullRate.knownUsd && rateState.prices['gpt-test-full-rate'].cache === null,
+    'dashboard shows the uncached input and output subtotal when the cached-input rate is missing');
 
   console.log('4a. Claude Code compaction');
   const retiredDetail = 'Fixture detail to remove after compaction.';
   const summaryText = '<summary>The project is Oak.</summary>';
   state.mode = { noTool: true, replyText: summaryText };
-  r = await post(base, '/v1/messages', msg({ tools: [], stream: false, messages: [
+  r = await post(base, '/v1/messages', msg({ model: 'gpt-6.2-sol', stream: false, messages: [
     { role: 'user', content: retiredDetail },
     { role: 'assistant', content: 'Understood.' },
-    { role: 'user', content: 'Summarize the conversation.' },
+    { role: 'user', content: 'Your task is to create a detailed summary of the conversation so far.' },
   ] }));
   const summary = JSON.parse(r.text).content?.find((c) => c.type === 'text')?.text;
-  ok(r.status === 200 && summary === summaryText && !state.last.body.tools,
-    'compaction summary reaches Claude Code as text');
+  const compact = JSON.parse((await get(base, '/api/state')).text).compaction;
+  ok(r.status === 200 && summary === summaryText && JSON.parse(r.text).content.length === 1
+    && state.last.body.tool_choice === 'none' && state.last.body.reasoning?.effort === 'low' && !state.last.body.reasoning?.summary
+    && compact.requests === 1 && compact.completed === 1 && compact.last.completed,
+    'native compaction produces a text-only summary and updates the dashboard');
   state.mode = { noTool: true };
   await post(base, '/v1/messages', msg({ messages: [
     { role: 'user', content: summary || '' },
@@ -128,6 +149,13 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const compactedInput = JSON.stringify(state.last.body.input);
   ok(compactedInput.includes(summaryText) && !compactedInput.includes(retiredDetail),
     'the next provider request uses the compacted conversation');
+  for (const errorMode of ['contextError', 'streamContextError']) {
+    state.mode = { [errorMode]: true };
+    r = await post(base, '/v1/messages', msg());
+    const error = r.status === 400 ? JSON.parse(r.text).error : events(r.text).find((e) => e.type === 'error')?.error;
+    ok(error?.type === 'invalid_request_error' && /^prompt is too long/.test(error.message),
+      `${errorMode} reaches Claude Code as a recognizable context error`, r.status + ' ' + r.text.slice(0, 180));
+  }
 
   console.log('4b. Claude Code native tools: calls are repaired');
   const NATIVE = [
@@ -186,7 +214,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   g = await get(base + 2, '/'); ok(g.status === 200 && JSON.parse(g.text).ok === true, 'plain GET / is still the JSON health answer (Claude Code health checks)');
   g = await get(base + 2, '/api/state'); const st = JSON.parse(g.text);
   ok(st.name === 'Claude Code Proxy' && st.totals.reqs > 0 && Array.isArray(st.log) && st.snippet.env.ANTHROPIC_BASE_URL.startsWith('http://127.0.0.1:'), '/api/state has status, counters, log and the settings snippet');
-  ok(st.cost.length > 0 && st.cost.every((row) => !row.priced), 'models without a rate are excluded from estimated spend');
+  ok(st.cost.length > 0 && st.cost.every((row) => !row.priced && row.knownUsd === null), 'models without a rate are excluded from estimated spend');
   ok(!g.text.includes('sk-test'), 'no API key appears in /api/state');
   let pc = await postH(base + 2, '/api/command', { command: 'status' }); ok(pc.status === 403, 'command without the x-proxy-ui header is refused (other websites cannot drive it)');
   pc = await postH(base + 2, '/api/command', { command: 'status' }, { 'x-proxy-ui': '1' }); ok(pc.status === 200 && /claude-gpt-proxy/.test(pc.text), 'status command works from the page');
@@ -250,6 +278,7 @@ cp.spawnSync = (file, args, options) => {
   ok(c.code === 0 && setup.baseUrl === providerUrl && setup.apiKey === setupToken && setup.model === 'deepseek-test' && /Models at the provider/.test(c.out) && /visible as you type/.test(c.out) && !c.out.includes(setupToken), 'start saves provider answers and shows the visible key prompt');
   const firstSettings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
   ok(/Proxy is up/.test(c.out) && firstSettings.model === 'deepseek-test' && JSON.parse((await get(cliPort, '/health')).text).model === 'deepseek-test', 'first start configures Claude Code and starts the server');
+  ok(firstSettings.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS === (windows ? '65536' : '120000'), 'setup caps the client context within the configured window');
   if (windows) ok(setup.contextWindow === 65536 && fs.readFileSync(legacyPath, 'utf8') === legacy && c.out.includes(configPath), 'Windows start saves under LocalAppData and preserves existing options');
   await cli('stop');
   c = await runCli(['setup'], `${providerUrl}\r\ntest-other-token\r\ngpt-test\r\n`);

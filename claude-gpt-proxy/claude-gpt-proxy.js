@@ -29,10 +29,10 @@ const readline = require('readline');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { configFile: CONFIG_FILE, configFileToRead, dataFile, logDir: LOGDIR } = require('./proxy-paths');
+const { configFile: CONFIG_FILE, configFileToRead, dataFile, logDir: LOGDIR, contextLimits } = require('./proxy-paths');
 
-const VERSION = '5.1';
-const REV = 2;   // v5.1: Claude Code tool-call repair (names, argument names, paths, enums, duplicates). v5.0: reasoning carried between tool calls, any model name, live thinking, <think> tags, documents, stop sequences, parallel-tool switch
+const VERSION = '5.3';
+const REV = 1;
 const PORT = parseInt(process.env.PROXY_PORT || '8787', 10);
 const HOST = process.env.PROXY_HOST || '127.0.0.1';
 
@@ -78,7 +78,7 @@ function loadConfig() {
     api: String(pick('api', 'UPSTREAM_API') || 'auto').toLowerCase(),
     stream: normStream(String(pick('stream', 'UPSTREAM_STREAM') || 'auto')),
     effort: (String(pick('reasoningEffort', 'UPSTREAM_REASONING_EFFORT')) || 'auto').toLowerCase(),
-    contextWindow: num(pick('contextWindow', 'PROXY_CONTEXT_WINDOW'), 200000),
+    ...contextLimits(f),
     maxEffort: (String(pick('maxEffort', 'PROXY_MAX_EFFORT')) || 'high').toLowerCase(),
     thinking: (String(pick('thinking', 'PROXY_THINKING')) || 'auto').toLowerCase(),
     behavior: (String(pick('behavior', 'PROXY_BEHAVIOR')) || 'on').toLowerCase(),
@@ -128,15 +128,17 @@ function loadConfig() {
   c.cacheKey = !/^(0|false|no|off)$/i.test(String(f.promptCacheKey !== undefined ? f.promptCacheKey : (env('PROXY_PROMPT_CACHE_KEY') || 'on')));
   c.cacheRetention = String(f.cacheRetention || env('PROXY_CACHE_RETENTION') || '');
   c.prices = Object.create(null);
-  // AgentRouter's public default group uses 500,000 quota per USD, 2 per input token, and 5x for output.
+  // The public default group publishes input and output rates. The cached-input rate is account dependent or unpublished.
   if (new URL(c.baseUrl).hostname === 'agentrouter.org') {
-    c.prices['gpt-6.2-sol'] = { in: 4, out: 20, cache: 1 };
+    c.prices['gpt-6.2-sol'] = { in: 4, out: 20, cache: null };
   }
   const rate = (v) => typeof v === 'number' || (typeof v === 'string' && v.trim()) ? Number(v) : NaN;
   for (const [model, v] of Object.entries(f.prices || {})) {
     if (!v || typeof v !== 'object') continue;
-    const input = rate(v.in), output = rate(v.out), cache = v.cache === undefined ? c.prices[model]?.cache ?? 1 : rate(v.cache);
-    if ([input, output, cache].every((n) => Number.isFinite(n) && n >= 0)) c.prices[model] = { in: input, out: output, cache };
+    const input = rate(v.in ?? c.prices[model]?.in), output = rate(v.out ?? c.prices[model]?.out), cache = rate(v.cache);
+    if ([input, output].every((n) => Number.isFinite(n) && n >= 0)) {
+      c.prices[model] = { in: input, out: output, cache: Number.isFinite(cache) && cache >= 0 ? cache : null };
+    }
   }
   c.maxConcurrency = Math.max(c.concurrency, num(pick('maxConcurrency', 'PROXY_MAX_CONCURRENCY'), 0) || c.concurrency * 2);   // hard cap: every chat may always run one request, up to this many in total
   c.syncSettings = f.syncSettings !== false && env('PROXY_SYNC_SETTINGS') !== '0';
@@ -178,12 +180,14 @@ if (new URL(cfg.baseUrl).port === String(PORT) && /^(127\.|localhost|0\.0\.0\.0)
 /* ================= runtime state ================= */
 const S = {
   started: Date.now(), seq: 0, active: 0, reqs: 0, ok: 0, fail: 0, lastError: '', lastUse: Date.now(),
-  apiMode: 'responses', tokenParam: 'max_completion_tokens', maxOutCap: 0, family: 0, noReasoning: false,
-  pauseUntil: 0, bad: {}, redirect: null, pin: '', lastMain: '', settingsOrig: null, badSummary: new Set(), netFails: 0, netLogged: false, resets: 0, fallback: false, streamFails: 0, okSince: 0, fbSince: 0,
+  usageUnreported: 0, compaction: { requests: 0, completed: 0, last: null }, lastReasoning: null,
+  apiMode: 'responses', tokenParam: 'max_completion_tokens', maxOutCap: 0, family: 0,
+  pauseUntil: 0, bad: {}, redirect: null, pin: '', lastMain: '', settingsOrig: null, netFails: 0, netLogged: false, resets: 0, fallback: false, streamFails: 0, okSince: 0, fbSince: 0,
 };
 function resetLearned() {
   S.apiMode = cfg.api === 'chat' ? 'chat' : 'responses';
-  S.tokenParam = 'max_completion_tokens'; S.maxOutCap = cfg.maxOutput; S.family = cfg.ipv4 ? 4 : 0; S.noReasoning = false; S.badSummary.clear(); S.noVerbosity = false;
+  S.tokenParam = 'max_completion_tokens'; S.maxOutCap = cfg.maxOutput; S.family = cfg.ipv4 ? 4 : 0; S.noVerbosity = false;
+  S.noReasoning = new Set(); S.noEffort = new Set(); S.badSummary = new Map();
   S.pauseUntil = 0; S.netFails = 0; S.fallback = false; S.streamFails = 0; S.okSince = 0; S.noCacheKey = false; S.noCacheRetention = false;
   S.noInc = new Set(); S.noEcho = false; S.noChatEcho = false; S.echoFails = 0; S.chatEchoFails = 0; S.noParallel = false; S.noChatEffortTools = new Set();
 }
@@ -420,7 +424,8 @@ const canEchoR = (model) => cfg.echoReasoning !== 'off' && !S.noEcho && !S.noInc
 const echoChatFor = (model) => cfg.chatReasoningEcho === 'on' || (cfg.chatReasoningEcho === 'auto' && !OPENAI_NAME.test(model));
 const stripEcho = (p) => (p.input ? { ...p, input: p.input.filter((x) => x.type !== 'reasoning') } : { ...p, messages: p.messages.map((m) => { if (m.reasoning_content === undefined) return m; const { reasoning_content, ...r } = m; return r; }) });
 function thinkBlocks(text, sigObj, rev) {   // a complete (non-stream) reply -> [] | [thinking] | [redacted_thinking]
-  const sig = sigObj ? encodeSig(sigObj) : THINK_SIG, shown = shapeThinking(text, rev.thinkChars, rev.thinkStyle);
+  const sig = sigObj && !rev.compact ? encodeSig(sigObj) : THINK_SIG;
+  const shown = rev.showThinking ? shapeThinking(text, rev.thinkChars, rev.thinkStyle) : '';
   if (shown) return [{ type: 'thinking', thinking: shown, signature: sig }];
   return sig !== THINK_SIG ? [{ type: 'redacted_thinking', data: sig }] : [];
 }
@@ -549,11 +554,22 @@ function fbList(model) {   // what to try when `model` fails: sol first (for ast
   return Array.from(new Set(l)).filter((m) => m && m !== model && !isBad(m));
 }
 const SESS = new Map(); let sessSeq = 0;
-function sessionOf(req, body) {   // which Claude Code chat sent this request (its subagents share it when Claude Code tells us the session id)
+function sessionKey(req, body) {   // Claude Code sends either a session header, JSON metadata or its older suffix format.
   let key = String(req.headers['x-claude-code-session-id'] || '').trim(), how = key ? 'header' : '';
-  if (!key) { const m = /session_([0-9a-f-]{8,})/i.exec(String((body.metadata && body.metadata.user_id) || '')); if (m) { key = m[1]; how = 'metadata'; } }
+  if (!key) {
+    const userId = body.metadata?.user_id;
+    let sessionId;
+    if (typeof userId === 'string' && userId.startsWith('{')) {
+      try { sessionId = JSON.parse(userId)?.session_id; } catch (_) { /* Older clients use a text suffix. */ }
+    } else if (typeof userId === 'string') sessionId = /session_([0-9a-f-]{8,})/i.exec(userId)?.[1];
+    if (typeof sessionId === 'string' && /^[0-9a-f-]{8,}$/i.test(sessionId)) { key = sessionId; how = 'metadata'; }
+  }
   const sys = systemText(body), first = (body.messages || [])[0];
   if (!key) { key = 'fp:' + crypto.createHash('sha1').update(sys.slice(0, 300) + '|' + (first ? textOf(first.content).slice(0, 500) : '')).digest('hex').slice(0, 16); how = 'fingerprint'; }
+  return { key, how, sys };
+}
+function sessionOf(req, body) {
+  const { key, how, sys } = sessionKey(req, body);
   let x = SESS.get(key);
   if (!x) {
     x = { n: ++sessSeq, key, how, reqs: 0, run: 0, last: 0, mainAt: 0, lastName: '', lastMain: '', model: '', tier: '', cwd: '', ovr: null };
@@ -591,15 +607,13 @@ function resolveTarget(requested, light, sess) {
   if (sess && !light) { sess.lastName = name; if (direct) sess.lastMain = direct; sess.model = model; sess.tier = tier; sess.mainAt = Date.now(); }
   return { model, tier, why };
 }
-function pickSummary(built, effort) {   // how detailed the reasoning summary (the thinking block) should be; the provider may refuse a mode, then we step down
-  if (cfg.summary) return cfg.summary;
-  // Claude Code can omit the thinking field for a custom model ID.
-  if (built.light || !(cfg.thinking === 'on' || (cfg.thinking === 'auto' && !built.thinkingDisabled))) return '';
-  let m = (built.profile && built.profile.summary) || 'effort';
+function pickSummary(built, effort, model) {
+  if (built.compact || built.light || !built.rev.showThinking) return '';
+  let m = cfg.summary || built.profile?.summary || 'effort';
   if (m === 'off') return '';
-  if (m === 'effort') m = effort === 'low' ? 'concise' : effort === 'high' ? 'detailed' : 'auto';
-  if (S.badSummary.has(m)) m = 'auto';
-  return S.badSummary.has(m) ? '' : m;
+  if (m === 'effort') m = effort === 'low' ? 'concise' : 'detailed';
+  const rejected = S.badSummary.get(model);
+  return [m, 'auto', 'concise'].find((style) => !rejected?.has(style)) || '';
 }
 function shapeThinking(text, max, style) {   // only compresses / tidies what the provider's summary says - never adds content
   const source = String(text || '');
@@ -706,17 +720,21 @@ function modelCommand(rest) {
   return `Chat #${target.n}${target.cwd ? ' (' + target.cwd + ')' : ''} now runs ${id}. The other chats and the default in settings.json are NOT changed. That chat's Claude Code still shows its old model name - use /model inside that chat to change the label.`;
 }
 
-function buildRequest(body, sess) {
-  const lightEarly = !(body.tools || []).some((t) => t && t.name && t.input_schema) && (body.max_tokens || 0) > 0 && (body.max_tokens || 0) <= 2048;
-  const tgt = resolveTarget(body.model, lightEarly, sess), tier = tgt.tier, tcfg = cfg.tiers[tier] || {};
+function buildRequest(body, sess, counting = false) {
+  const last = body.messages?.at(-1);
+  const compact = last?.role === 'user' && /Your task is to create a detailed summary of the conversation so far/i.test(textOf(last.content));
+  const tools = (body.tools || []).filter((t) => t && t.name && t.input_schema);
+  const light = !compact && !tools.length && (body.max_tokens || 0) > 0 && (body.max_tokens || 0) <= 2048;
+  const tgt = resolveTarget(body.model, light, counting && sess ? { ...sess, ovr: sess.ovr && { ...sess.ovr } } : sess), tier = tgt.tier, tcfg = cfg.tiers[tier] || {};
   const model = tgt.model, rev = new Map();
   rev.thinkChars = tcfg.thinkChars; rev.thinkStyle = tcfg.thinkStyle;
-  const tools = (body.tools || []).filter((t) => t && t.name && t.input_schema);
   tools.forEach((t) => rev.set(toSafeName(t.name), t.name));
   rev.schemas = new Map(tools.map((t) => [t.name, t.input_schema]));
   rev.cwd = cwdOf(body);
   rev.stops = Array.isArray(body.stop_sequences) ? body.stop_sequences.filter((x) => typeof x === 'string' && x) : [];
-  rev.echoChat = echoChatFor(model); rev.inlineThink = cfg.inlineThink;
+  rev.echoChat = echoChatFor(model); rev.inlineThink = cfg.inlineThink && !OPENAI_NAME.test(model);
+  rev.showThinking = !compact && (cfg.thinking === 'on' || (cfg.thinking === 'auto' && body.thinking?.type !== 'disabled'));
+  rev.compact = compact;
   const chat = buildChat(body, model, rev.echoChat), resp = buildResponses(body, model, cfg.echoReasoning !== 'off');
   if (tools.length) {
     chat.tools = tools.map((t) => ({ type: 'function', function: { name: toSafeName(t.name), description: t.description || '', parameters: toolParams(t.input_schema) } }));
@@ -725,6 +743,7 @@ function buildRequest(body, sess) {
     if (c1) chat.tool_choice = c1;
     if (c2) resp.tool_choice = c2;
     if (body.tool_choice && body.tool_choice.disable_parallel_tool_use) { chat.parallel_tool_calls = false; resp.parallel_tool_calls = false; }   // Claude Code asks for one tool at a time
+    if (compact) chat.tool_choice = resp.tool_choice = 'none';   // Claude Code's summarizer asks for a text reply.
   }
   if (Array.isArray(body.stop_sequences) && body.stop_sequences.length) chat.stop = body.stop_sequences.slice(0, 4);
   const fmt = body.output_format || (body.output_config && body.output_config.format);
@@ -732,18 +751,16 @@ function buildRequest(body, sess) {
     resp.text = { format: { type: 'json_schema', name: 'result', schema: cleanSchema(fmt.schema), strict: false } };
     chat.response_format = { type: 'json_schema', json_schema: { name: 'result', schema: cleanSchema(fmt.schema), strict: false } };
   }
-  const light = !tools.length && (body.max_tokens || 0) > 0 && (body.max_tokens || 0) <= 2048;
   const bh0 = tools.length && !light ? behaviorText() : '';   // instruction layer only for real agent work, tagged with the active tier
   const bh = bh0 ? bh0 + '\n<active_profile>' + tier + '</active_profile>' : '';
   if (bh) {
     resp.instructions = (resp.instructions ? resp.instructions + '\n\n' : '') + bh;
     if (chat.messages[0] && chat.messages[0].role === 'system') chat.messages[0].content += '\n\n' + bh; else chat.messages.unshift({ role: 'system', content: bh });
   }
-  const thinkingDisabled = body.thinking?.type === 'disabled';
   const h = (x) => crypto.createHash('md5').update(typeof x === 'string' ? x : JSON.stringify(x)).digest('hex').slice(0, 12);
   const pfx = { sys: h(resp.instructions || ''), tools: h(resp.tools || []), msgs: resp.input.map(h) };   // fingerprint of what the provider's cache sees, to explain a miss
   const sysAll = systemText(body), sysHead = h(sysAll.slice(0, 1500) + '|' + tools.length);   // main chat and subagents have different system prompts -> different cache keys
-  return { pfx, sessKey: sess ? sess.key : 'none', sysHead, chat, resp, rev, model, maxTokens: body.max_tokens || 0, light, clientEffort: clientEffort(body), thinkingDisabled, tierEffort: tcfg.effort || '', profile: { tier, ...tcfg }, why: tgt.why };
+  return { pfx, sessKey: sess ? sess.key : 'none', sysHead, chat, resp, rev, model, maxTokens: body.max_tokens || 0, compact, light, clientEffort: clientEffort(body), tierEffort: tcfg.effort || '', profile: { tier, ...tcfg }, why: tgt.why };
 }
 
 
@@ -762,53 +779,104 @@ function pfxDiff(prev, cur) {   // what changed between this request and the pre
 const COST = new Map(), RECENT = [];
 const usdFormat = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 });
 const money = (x) => (x == null ? '-' : usdFormat.format(x));
-function account(st, built, sess, u) {   // called after the reply was delivered; must never throw into the request
+
+function estimateInput(built, sess, mode = S.apiMode) {
+  const payload = mode === 'responses' ? built.resp : built.chat;
+  let media = 0;
+  // Encoded reasoning and attachments travel over the wire but their base64 lengths are not token counts.
+  const normalized = JSON.stringify(payload, (key, value) => {
+    if (key === 'encrypted_content') return undefined;
+    if (typeof value === 'string' && value.startsWith('data:')) {
+      if (key === 'url' || key === 'image_url') media += 850;
+      else if (key === 'file_data') media += 2000;
+      else return value;
+      return '';
+    }
+    return value;
+  });
+  const raw = Math.ceil(Buffer.byteLength(normalized) / 4) + media;
+  const sample = sess?.tokenSamples?.get(mode + ':' + cacheKeyFor(built, built.model));
+  const ratio = sample && !media && raw >= sample.raw * 0.5 && raw <= sample.raw * 2 ? sample.ratio : 1;
+  return { raw, media, tokens: Math.ceil(raw * ratio) };
+}
+
+function priceRequest(usage, rates) {
+  if (!rates) return { usd: null, knownUsd: null, note: 'model rate unavailable' };
+  const outputUsd = (usage.out * rates.out) / 1e6;
+  if (usage.in > 0 && usage.cached == null && rates.cache !== 1) {
+    return { usd: null, knownUsd: outputUsd, note: 'cache usage unreported' };
+  }
+  const cached = usage.cached ?? 0;
+  const knownUsd = ((usage.in - cached) * rates.in) / 1e6 + outputUsd;
+  if (cached > 0 && rates.cache == null) return { usd: null, knownUsd, note: 'cache rate unavailable' };
+  const usd = knownUsd + (cached * rates.in * (rates.cache ?? 0)) / 1e6;
+  return { usd, knownUsd: usd, note: '' };
+}
+
+function spendText(usd, knownUsd, note) {
+  if (usd != null) return 'est. ' + money(usd);
+  const amount = knownUsd == null ? 'unavailable' : 'partial ' + money(knownUsd);
+  return 'est. ' + amount + ' (' + note + ')';
+}
+
+function account(st, built, sess, u, mode) {   // called after the reply was delivered; must never throw into the request
   try {
-    if (u?.in == null || u?.out == null) return;
-    // A provider that omits cache usage leaves only the full input rate for the estimate.
+    if (u?.in == null || u?.out == null) { S.usageUnreported++; st.cacheTxt = 'est. unavailable (usage unreported)'; return; }
     const model = st.model, cached = u.cached ?? 0, out = u.out, pr = cfg.prices[model], now = Date.now();
-    const usd = pr ? ((u.in - cached) * pr.in + cached * pr.in * pr.cache + out * pr.out) / 1e6 : null;
+    const { usd, knownUsd, note: pricingNote } = priceRequest(u, pr);
     const nocache = pr ? (u.in * pr.in + out * pr.out) / 1e6 : null;
+    const est = st.estimate;
+    if (est && !est.media && est.raw >= 1024 && u.in / est.raw >= 0.45 && u.in / est.raw <= 2) {
+      sess.tokenSamples ??= new Map();
+      if (sess.tokenSamples.size >= 32) sess.tokenSamples.delete(sess.tokenSamples.keys().next().value);
+      sess.tokenSamples.set(mode + ':' + cacheKeyFor(built, model), { raw: est.raw, ratio: u.in / est.raw });
+    }
     const key = cacheKeyFor(built, model); sess.pfx = sess.pfx || {};
     const prev = sess.pfx[key], d = pfxDiff(prev && prev.info, built.pfx), age = prev ? Math.round((now - prev.at) / 1000) : 0;
     let verdict = '', waste = 0, miss = false;
     const expected = prev && d.same ? Math.min(prev.in, u.in) : 0;
     if (u.cached != null && prev && age < 540 && u.in > 4000) {
       if (d.same && expected > 2000 && cached < expected * 0.5) {
-        miss = true; waste = pr ? (expected - cached) * pr.in * (1 - pr.cache) / 1e6 : 0;
-        verdict = `CACHE MISS: ~${fmtK(expected)} tokens that were sent ${age}s ago were billed at full price${pr ? ` (extra ~${money(waste)})` : ''}. Our request was identical to the previous one, so the provider did not reuse its cache (its routing or cache expiry)`;
+        miss = true; waste = pr?.cache != null ? (expected - cached) * pr.in * (1 - pr.cache) / 1e6 : 0;
+        verdict = `CACHE MISS: reused request prefix from ${age}s ago, expected ~${fmtK(expected)} cached tokens${waste ? ` (extra ~${money(waste)})` : ''}`;
       } else if (!d.same && d.why && cached < u.in * 0.5) {
-        waste = pr ? (u.in - cached) * pr.in * (1 - pr.cache) / 1e6 : 0;
-        verdict = `CACHE RESET: ${d.why}; this request paid for ~${fmtK(u.in - cached)} tokens again${pr ? ` (~${money(waste)})` : ''}`;
+        waste = pr?.cache != null ? (u.in - cached) * pr.in * (1 - pr.cache) / 1e6 : 0;
+        verdict = `CACHE RESET: ${d.why}. ~${fmtK(u.in - cached)} input tokens were uncached${waste ? ` (extra ~${money(waste)})` : ''}`;
       }
     } else if (u.cached != null && prev && age >= 540 && u.in > 4000 && cached < u.in * 0.5) verdict = `cold cache: the previous request of this chat was ${Math.round(age / 60)} min ago`;
     sess.pfx[key] = { info: built.pfx, in: u.in, at: now };
     const cacheText = u.cached == null ? 'cache unreported' : `cache ${u.in > 0 ? Math.round(cached * 100 / u.in) : 0}%`;
     sess.cacheNote = verdict || (u.in > 4000 ? `${cacheText} on ${model}` : sess.cacheNote || '');
-    let c = COST.get(model); if (!c) { c = { reqs: 0, in: 0, cached: 0, cacheUnreported: 0, out: 0, usd: 0, nocache: 0, misses: 0, resets: 0, waste: 0, priced: false }; COST.set(model, c); }
+    let c = COST.get(model);
+    if (!c) {
+      c = { reqs: 0, in: 0, cached: 0, cacheUnreported: 0, out: 0, reasoning: 0, usd: 0, knownUsd: 0, knownReqs: 0, nocache: 0, misses: 0, resets: 0, waste: 0, priced: false, pricedReqs: 0 };
+      COST.set(model, c);
+    }
     c.reqs++; c.in += u.in; c.cached += cached; c.out += out;
+    c.reasoning += u.reasoning ?? 0;
     if (u.cached == null) c.cacheUnreported++;
-    if (usd != null) { c.usd += usd; c.nocache += nocache; c.priced = true; }
+    if (knownUsd != null) { c.knownUsd += knownUsd; c.knownReqs++; }
+    if (usd != null) { c.usd += usd; c.nocache += nocache; c.priced = true; c.pricedReqs++; }
+    else c.pricingNote = pricingNote;
     if (miss) c.misses++; else if (verdict.startsWith('CACHE RESET')) c.resets++; c.waste += waste;
     sess.usd = (sess.usd || 0) + (usd || 0);
-    st.cacheTxt = cacheText + (usd != null ? '  est. ' + money(usd) : '');
+    st.cacheTxt = cacheText + '  ' + spendText(usd, knownUsd, pricingNote);
     if (verdict && /^(CACHE MISS|CACHE RESET)/.test(verdict)) warn(`#${st.id} chat ${sess.n} ${model}: ${verdict}`);
-    RECENT.push({ t: stamp(), chat: sess.n, model, in: u.in, cached: u.cached, out, usd, miss }); if (RECENT.length > 40) RECENT.shift();
+    RECENT.push({ t: stamp(), request: st.id, chat: sess.n, model, in: u.in, cached: u.cached, out, reasoning: u.reasoning, usd, knownUsd, pricingNote, miss }); if (RECENT.length > 40) RECENT.shift();
     const csv = path.join(LOGDIR, 'usage.csv');
     try { if (!fs.existsSync(csv)) fileAppend('usage.csv', 'time,request,chat,model,prompt_tokens,cached_tokens,output_tokens,est_usd,note'); } catch (_) { /* ignore */ }
-    fileAppend('usage.csv', [new Date().toISOString(), '#' + st.id, sess.n, model, u.in, u.cached ?? '', out, usd == null ? '' : usd.toFixed(6), '"' + verdict.replace(/"/g, "'").slice(0, 90) + '"'].join(','));
+    fileAppend('usage.csv', [new Date().toISOString(), '#' + st.id, sess.n, model, u.in, u.cached ?? '', out, usd == null ? '' : usd.toFixed(6), '"' + (verdict || pricingNote).replace(/"/g, "'").slice(0, 90) + '"'].join(','));
   } catch (e) { warn('cost tracking skipped: ' + e.message); }
 }
 function costText(reset) {
-  if (reset) { COST.clear(); RECENT.length = 0; for (const x of SESS.values()) x.usd = 0; return 'Cost counters cleared.'; }
-  if (!COST.size) return 'No finished requests with token usage yet.';
-  const rows = [...COST.entries()].map(([m, c]) => `${m.padEnd(15)} ${String(c.reqs).padStart(5)}  ${String(c.in).padStart(7)}  ${(c.in && !c.cacheUnreported ? Math.round(c.cached * 100 / c.in) + '%' : '-').padStart(6)}  ${String(c.out).padStart(6)}  ${(c.priced ? money(c.usd) : 'no price').padStart(8)}  ${(c.priced ? money(c.nocache) : '-').padStart(10)}  ${String(c.misses).padStart(4)}/${String(c.resets).padEnd(3)} ${c.priced ? money(c.waste) : '-'}`);
+  if (reset) { COST.clear(); RECENT.length = 0; S.usageUnreported = 0; for (const x of SESS.values()) x.usd = 0; return 'Cost counters cleared.'; }
+  if (!COST.size) return `No finished requests with provider-reported input and output. Usage missing on ${S.usageUnreported} requests.`;
+  const rows = [...COST.entries()].map(([m, c]) => `${m.padEnd(15)} ${String(c.reqs).padStart(5)}  ${String(c.in).padStart(7)}  ${(c.in && !c.cacheUnreported ? Math.round(c.cached * 100 / c.in) + '%' : '-').padStart(6)}  ${(c.knownReqs ? money(c.knownUsd) : '-').padStart(8)}  ${c.pricedReqs}/${c.reqs} fully priced${c.pricingNote ? ' (' + c.pricingNote + ')' : ''}`);
   const chats = [...SESS.values()].filter((x) => x.usd).sort((a, b) => a.n - b.n).map((x) => `  chat #${x.n} ${(x.model || '-').padEnd(14)} ${money(x.usd).padStart(8)}${x.cwd ? '  ' + x.cwd : ''}${x.cacheNote ? '  | ' + x.cacheNote.slice(0, 80) : ''}`);
-  const rec = RECENT.slice(-8).map((r) => `  ${r.t} chat ${r.chat} ${r.model.padEnd(14)} input ${r.in}  cached ${r.cached ?? 'unreported'}`.padEnd(66) + ` out ${String(r.out).padStart(5)}  ${money(r.usd)}${r.miss ? '  <- MISS' : ''}`);
-  return ['Estimated spend for tracked requests in USD. Missing cache rates or usage use the full input rate.',
-    'Your provider account shows billed credits.',
-    'model           reqs    input   cache    out  est. USD  without-cache  miss/reset  extra-paid',
-    ...rows, 'Per chat:', ...(chats.length ? chats : ['  -']), 'Latest requests:', ...rec,
+  const rec = RECENT.slice(-8).map((r) => `  ${r.t} chat ${r.chat} ${r.model.padEnd(14)} input ${r.in}  cached ${r.cached ?? 'unreported'}`.padEnd(66) + ` out ${String(r.out).padStart(5)}  ${spendText(r.usd, r.knownUsd, r.pricingNote)}${r.miss ? '  <- MISS' : ''}`);
+  return ['Estimated spend in USD includes charges with known usage and rates. Your provider account shows billed credits.',
+    'model           reqs    input   cache    out  est. USD  coverage',
+    ...rows, `Requests without complete usage: ${S.usageUnreported}`, 'Per chat (fully priced requests):', ...(chats.length ? chats : ['  -']), 'Latest requests:', ...rec,
     'logs\\usage.csv records requests with reported input and output. Run cost reset to reset these totals.'].join('\n');
 }
 function cacheText() {
@@ -822,6 +890,13 @@ function cacheText() {
 const errText = (t) => { try { const j = JSON.parse(t); return (j.error && (j.error.message || JSON.stringify(j.error))) || j.message || t; } catch (_) { return t; } };
 const TEMP_RE = /rate limit|too many requests|exceeded|overloaded|capacity|try again|temporar|timed? ?out|terminated|aborted|stalled|unavailable|bad gateway|server error|internal error|econnreset|epipe|socket|fetch failed|empty response|silent/i;
 const STREAM_FAIL_RE = /terminated|aborted|stalled|empty response|econnreset|socket hang up|unreadable/i;
+const CONTEXT_RE = /context_length_exceeded|context.{0,30}(length|window)|maximum context|prompt is too long|input.{0,25}too long|too many input tokens|exceeds? .{0,30}context/i;
+const contextError = (message) => /^prompt is too long/i.test(message) ? message : `prompt is too long: ${message}`;
+function providerError(error, fallback = 'The provider returned an error') {
+  const message = (typeof error === 'string' ? error : error?.message) || fallback;
+  return CONTEXT_RE.test(`${error?.code || ''} ${message}`)
+    ? Object.assign(new Error(contextError(message)), { status: 400 }) : new Error(message);
+}
 
 function noteNetFail(e) {
   S.netFails++;
@@ -871,13 +946,19 @@ async function callUpstream(built, ctx) {
     if (ac.signal.aborted) return { aborted: true };
     if (cfg.rpm > 0) { const gap = 60000 / cfg.rpm, now = Date.now(), at = Math.max(now, S.nextSlot || 0); S.nextSlot = at + gap; if (at > now) { setPhase('cooldown'); await sleep(at - now, ac.signal); if (ac.signal.aborted) return { aborted: true }; } }
     const mode = S.apiMode, streaming = upstreamStreaming();
+    if (mode !== st.estimateMode || built.model !== st.estimatedModel) {
+      st.estimate = estimateInput(built, st.sess, mode);
+      st.est = st.estimate.tokens;
+      st.estimateMode = mode;
+      st.estimatedModel = built.model;
+      if (!st.res.__messageStarted) st.res.__estimate = st.est;
+    }
     let base = mode === 'responses' ? built.resp : built.chat;
     if (built.echoOff || (mode === 'responses' ? S.noEcho : S.noChatEcho)) base = stripEcho(base);   // the provider refused reasoning that was sent back: go on without it
     const payload = { ...base, stream: streaming };
     if (S.noParallel) delete payload.parallel_tool_calls;
     if (mode === 'chat' && streaming) payload.stream_options = { include_usage: true };
-    // v4 effort: "auto" = side requests (no tools, short answer) think at "low"; real work keeps the provider default. low|medium|high|off force it.
-    // effort: auto = what Claude Code asked for, capped at maxEffort (default medium); side requests = low. client = uncapped. low|medium|high|off force it.
+    // Custom model IDs may omit an effort request. Supply a default for OpenAI reasoning models.
     const rank = { low: 1, medium: 2, high: 3 };
     let effort;
     if (cfg.effort === 'auto' && built.tierEffort && !built.light) effort = built.tierEffort === 'client' ? built.clientEffort : built.tierEffort === 'off' ? '' : built.tierEffort;
@@ -885,19 +966,27 @@ async function callUpstream(built, ctx) {
     else if (cfg.effort === 'client') effort = built.clientEffort;
     else if (cfg.effort === 'off') effort = '';
     else effort = cfg.effort;
-    if (built.effortDrop) { const order = ['low', 'medium', 'high'], cur = effort ? order.indexOf(effort) : 1; effort = order[Math.max(0, (cur < 0 ? 1 : cur) - built.effortDrop)]; }
-    const summary = pickSummary(built, effort);
-    if (!S.noReasoning && (effort || summary)) {
-      if (mode === 'responses') { payload.reasoning = {}; if (effort) payload.reasoning.effort = effort; if (summary) payload.reasoning.summary = summary; }
-      else if (effort && (!(payload.tools && payload.tools.length) || ((cfg.chatEffortWithTools === 'on' || (cfg.chatEffortWithTools === 'auto' && !OPENAI_NAME.test(payload.model))) && !S.noChatEffortTools.has(payload.model)))) payload.reasoning_effort = effort;
+    if (cfg.effort === 'auto' && !effort && built.tierEffort !== 'off' && built.rev.showThinking && OPENAI_NAME.test(payload.model)) {
+      effort = cfg.maxEffort === 'low' ? 'low' : 'medium';
     }
-    if (mode === 'responses' && !built.light && cfg.echoReasoning !== 'off' && !S.noInc.has(payload.model)) payload.include = ['reasoning.encrypted_content'];   // lets GPT hand its reasoning to us, so it can be sent back after tool calls
+    if (built.compact && OPENAI_NAME.test(payload.model) && cfg.effort !== 'off') effort = 'low';
+    if (built.retryEffort && rank[effort] > rank[built.retryEffort]) effort = built.retryEffort;
+    const capability = `${mode}:${payload.model}`;
+    if (S.noEffort.has(capability)) effort = '';
+    const summary = mode === 'responses' ? pickSummary(built, effort, payload.model) : '';
+    if (!S.noReasoning.has(capability) && (effort || summary)) {
+      if (mode === 'responses') { payload.reasoning = {}; if (effort) payload.reasoning.effort = effort; if (summary) payload.reasoning.summary = summary; }
+      else if (effort && (!payload.tools?.length || (cfg.chatEffortWithTools !== 'off' && !S.noChatEffortTools.has(payload.model)))) payload.reasoning_effort = effort;
+    }
+    if (mode === 'responses' && !built.light && !built.compact && cfg.echoReasoning !== 'off' && !S.noInc.has(payload.model)) payload.include = ['reasoning.encrypted_content'];
     for (const x of cfg.extraBody) { try { if (new RegExp(x.match, 'i').test(payload.model) && (!x.mode || x.mode === mode)) Object.assign(payload, x.body); } catch (_) { /* bad pattern */ } }
     const vb = cfg.verbosity === 'auto' ? (built.profile && built.profile.verbosity) : cfg.verbosity;   // auto = the tier's own answer length
     if (mode === 'responses' && vb && vb !== 'off' && !S.noVerbosity && !built.light) payload.text = { ...(payload.text || {}), verbosity: vb };
     if (mt) payload[mode === 'responses' ? 'max_output_tokens' : S.tokenParam] = mt;
     if (cfg.cacheKey && !S.noCacheKey && !built.light) payload.prompt_cache_key = cacheKeyFor(built, payload.model);   // same chat + same model -> same provider cache (gateways route on this key)
     if (cfg.cacheRetention && !S.noCacheRetention && !built.light) payload.prompt_cache_retention = cfg.cacheRetention;
+    st.summary = payload.reasoning?.summary || '';
+    st.effort = payload.reasoning?.effort || payload.reasoning_effort || '';
     if (cfg.debug) info(`[debug] #${st.id} ${mode} ${JSON.stringify(payload).slice(0, 1200)}`);
     const headers = { 'content-type': 'application/json', accept: '*/*', authorization: `Bearer ${cfg.apiKeys[(S.keyIdx || 0) % cfg.apiKeys.length]}` };
     const ua = clientReq.headers['user-agent'];
@@ -943,8 +1032,8 @@ async function callUpstream(built, ctx) {
     if (cfg.debug) info(`[debug] #${st.id} provider ${code}: ${msg.slice(0, 300)}`);
 
     if (code === 400 && streaming && cfg.stream === 'auto' && /stream/i.test(msg) && /not (?:supported|allowed|available)|unsupported/i.test(msg) && !/rate|context|token/i.test(msg)) { S.fallback = true; S.fbSince = Date.now(); S.okSince = 0; warn('provider refuses streaming - using single replies'); continue; }
-    if (code === 400 && /context.{0,30}(length|window)|maximum context|too many tokens|prompt is too long|input.{0,25}too long|exceeds? .{0,30}(context|token limit)|reduce the length/i.test(msg)) {
-      return { error: { status: 400, message: `prompt is too long: ${st.est} tokens > ${cfg.contextWindow} maximum (${msg.slice(0, 160)})` } };   // Claude Code reads this exact wording and compacts
+    if (code === 413 || ((code === 400 || code === 422) && CONTEXT_RE.test(text))) {
+      return { error: { status: 400, message: contextError(msg) } };
     }
     if (code === 400 && (payload.text || payload.response_format) && /text\.format|response_format|json_schema|structured/i.test(msg)) { delete built.resp.text; delete built.chat.response_format; continue; }
     if ((code === 400 || code === 404) && cfg.api === 'auto') {
@@ -962,8 +1051,20 @@ async function callUpstream(built, ctx) {
     }
     if (code === 400 && mode === 'chat' && payload.reasoning_effort && payload.tools && /reasoning/i.test(msg) && !S.noChatEffortTools.has(payload.model)) { S.noChatEffortTools.add(payload.model); info(`${payload.model} does not accept reasoning_effort together with tools - sending tools without it`); continue; }
     if (code === 400 && payload.parallel_tool_calls !== undefined && /parallel_tool_calls|parallel tool/i.test(msg) && !S.noParallel) { S.noParallel = true; info('provider does not accept parallel_tool_calls - sending without it'); continue; }
-    if (code === 400 && /summary/i.test(msg) && summary && !cfg.summary) { S.badSummary.add(summary); info(`provider does not allow reasoning summary "${summary}" - using ${summary !== 'auto' ? 'auto' : 'none'}`); continue; }
-    if (code === 400 && /reasoning/i.test(msg) && !S.noReasoning && (effort || summary)) { S.noReasoning = true; info('provider rejects the reasoning setting - sending without it'); continue; }
+    if (code === 400 && /summary/i.test(msg) && payload.reasoning?.summary) {
+      const rejected = S.badSummary.get(payload.model) || new Set();
+      if (!rejected.has(payload.reasoning.summary)) {
+        rejected.add(payload.reasoning.summary); S.badSummary.set(payload.model, rejected);
+        info(`${payload.model} rejected the ${payload.reasoning.summary} reasoning summary. Trying a supported summary mode.`);
+        continue;
+      }
+    }
+    if (code === 400 && /effort/i.test(msg) && (payload.reasoning?.effort || payload.reasoning_effort) && !S.noEffort.has(capability)) {
+      S.noEffort.add(capability); info(`${payload.model} rejected reasoning effort via ${mode}. Keeping other supported reasoning options.`); continue;
+    }
+    if (code === 400 && /reasoning/i.test(msg) && !S.noReasoning.has(capability) && (payload.reasoning || payload.reasoning_effort)) {
+      S.noReasoning.add(capability); info(`${payload.model} rejected reasoning settings via ${mode}. Using its provider defaults.`); continue;
+    }
     if (code === 400 && mt) {
       const lim = /(?:at most|maximum|max(?:imum)? allowed|limit(?: is)?|less than or equal to|<=)\D{0,25}(\d{3,7})/i.exec(msg);
       if (lim && +lim[1] < mt) { mt = S.maxOutCap = +lim[1]; info(`provider limits output to ${mt} tokens - adjusted`); continue; }
@@ -996,9 +1097,13 @@ async function callUpstream(built, ctx) {
 const repairJson = (s) => { let out = '', stack = [], str = false, esc = false; for (const ch of s) { out += ch; if (str) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') str = false; continue; } if (ch === '"') str = true; else if (ch === '{') stack.push('}'); else if (ch === '[') stack.push(']'); else if ((ch === '}' || ch === ']') && stack.length) stack.pop(); } if (str) out += '"'; return out.replace(/[,:\s]+$/, '') + stack.reverse().join(''); };
 const parseArgs = (s, repair) => { if (!s || !String(s).trim()) return {}; try { const v = JSON.parse(s); return v && typeof v === 'object' ? v : {}; } catch (_) { if (repair) { try { const v = JSON.parse(repairJson(String(s))); if (v && typeof v === 'object') return v; } catch (__) { /* give up */ } } return null; } };
 const sse = (res, event, data) => {
-  if (!res.headersSent && res.__model !== undefined) {   // lazy start: nothing is sent until the first real event, so early failures can still be retried
+  if (!res.headersSent && res.__model !== undefined) {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
-    res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: genId('msg_'), type: 'message', role: 'assistant', model: res.__model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } })}\n\n`);
+  }
+  if (event !== 'ping' && !res.__messageStarted && res.__model !== undefined) {
+    res.__messageStarted = true;
+    const usage = anthropicUsage(res.__startUsage, res.__estimate, true);
+    res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: genId('msg_'), type: 'message', role: 'assistant', model: res.__model, content: [], stop_reason: null, stop_sequence: null, usage } })}\n\n`);
   }
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 };
@@ -1010,54 +1115,88 @@ function providerUsage(raw, mode) {
   const responses = mode === 'responses';
   const input = count(responses ? raw.input_tokens : raw.prompt_tokens);
   const output = count(responses ? raw.output_tokens : raw.completion_tokens);
-  const cached = count(responses ? raw.input_tokens_details?.cached_tokens : raw.prompt_tokens_details?.cached_tokens);
-  return { in: input, out: output, cached: input != null && cached != null && cached <= input ? cached : null };
+  const cached = count(responses ? raw.input_tokens_details?.cached_tokens : raw.prompt_tokens_details?.cached_tokens)
+    ?? count(raw.prompt_cache_hit_tokens);
+  const reasoning = count(responses ? raw.output_tokens_details?.reasoning_tokens : raw.completion_tokens_details?.reasoning_tokens);
+  return {
+    in: input, out: output,
+    cached: input != null && cached != null && cached <= input ? cached : null,
+    reasoning: output != null && reasoning != null && reasoning <= output ? reasoning : null,
+  };
 }
 
-function anthropicUsage(usage) {
+function anthropicUsage(usage, estimatedInput = 0, opening = false) {
   // OpenAI-compatible input totals include cached tokens. Claude Code sums the two Anthropic fields.
   const cached = usage?.cached ?? 0;
-  return { input_tokens: (usage?.in ?? 0) - cached, cache_read_input_tokens: cached, cache_creation_input_tokens: 0, output_tokens: usage?.out ?? 0 };
+  const result = { input_tokens: (usage?.in ?? estimatedInput) - cached, cache_read_input_tokens: cached, cache_creation_input_tokens: 0, output_tokens: opening ? 0 : usage?.out ?? 0 };
+  if (!opening && usage?.reasoning != null) result.output_tokens_details = { thinking_tokens: usage.reasoning };
+  return result;
 }
 
 /* common emitter used by both stream converters */
 function emitter(res, model, rev, up) {
   res.__model = model;
-  let idx = -1, textOpen = false, got = false, sealed = false, thinkOpen = false, sent = 0, cut = false, anyVisible = false;
+  let idx = -1, textOpen = false, got = false, thinkOpen = false, sent = 0, cut = false, anyVisible = false;
   let think = '', rawThink = '', hold = '', stopHit = '', ended = false, itState = rev.inlineThink ? 'start' : 'off', itBuf = '';
-  const rItems = [], calls = new Map(), stops = rev.stops || [], maxStop = stops.reduce((m, x) => Math.max(m, x.length), 0);
+  const rItems = [], seenReasoning = new Set(), calls = new Map(), stops = rev.stops || [], maxStop = stops.reduce((m, x) => Math.max(m, x.length), 0);
   const live = rev.thinkStyle === 'full' && cfg.thinkLive;
   const T = (type, data) => sse(res, type, data);
   const mkSig = () => (rItems.length ? encodeSig({ m: model, r: rItems }) : rev.echoChat && rawThink ? encodeSig({ m: model, c: rawThink }) : THINK_SIG);
-  const openThink = () => { if (thinkOpen) return; idx++; thinkOpen = true; res.__emitted = true; res.__content = true; T('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'thinking', thinking: '', signature: '' } }); };
-  const thinkDelta = (t) => { if (!t || cut) return; const max = rev.thinkChars || 0; if (max && sent + t.length > max) { t = t.slice(0, Math.max(0, max - sent)); cut = true; } if (t) { sent += t.length; T('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'thinking_delta', thinking: t } }); } if (cut) T('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'thinking_delta', thinking: ' …' } }); };
+  const closeText = () => {
+    if (!textOpen) return;
+    T('content_block_stop', { type: 'content_block_stop', index: idx });
+    textOpen = false;
+  };
+  const openThink = () => {
+    closeText();
+    idx++; thinkOpen = true; res.__emitted = true; res.__content = true;
+    T('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'thinking', thinking: '', signature: '' } });
+  };
+  const writeThought = (t) => {
+    res.__thinkingChars = (res.__thinkingChars || 0) + t.length;
+    T('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'thinking_delta', thinking: t } });
+  };
+  const thinkDelta = (t) => {
+    if (!t || cut) return;
+    const max = rev.thinkChars || 0;
+    if (max && sent + t.length > max) { t = t.slice(0, Math.max(0, max - sent)); cut = true; }
+    if (t) { sent += t.length; writeThought(t); }
+    if (cut) writeThought(' …');
+  };
   const addThink = (t) => {
-    if (!t || sealed) return; think += t; rawThink += t;
+    if (typeof t !== 'string' || !t || rev.compact) return;
+    if (rev.echoChat) rawThink += t;
+    if (!rev.showThinking) return;
+    think += t;
     if (!live) return;
     if (!thinkOpen && think.length >= cfg.thinkLiveMin) { openThink(); thinkDelta(think); return; }
     if (thinkOpen) thinkDelta(t);
   };
-  const closeThink = () => {   // thinking is finished (text, a tool call or the end came): write the signature that carries the reasoning to the next turn
-    if (sealed) return; sealed = true;
+  const closeThink = () => {
+    if (!think && !rawThink && !rItems.length) return;
     const sig = mkSig();
-    if (thinkOpen) { if (!cut && think.length > sent && live) thinkDelta(think.slice(sent)); T('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'signature_delta', signature: sig } }); T('content_block_stop', { type: 'content_block_stop', index: idx }); thinkOpen = false; return; }
-    const shown = shapeThinking(think, rev.thinkChars, rev.thinkStyle);
+    const shown = thinkOpen ? '' : shapeThinking(think, rev.thinkChars, rev.thinkStyle);
     if (shown) {
-      idx++; res.__emitted = true;
-      T('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'thinking', thinking: '', signature: '' } });
-      T('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'thinking_delta', thinking: shown } });
+      openThink();
+      writeThought(shown);
+    }
+    if (thinkOpen) {
       T('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'signature_delta', signature: sig } });
       T('content_block_stop', { type: 'content_block_stop', index: idx });
-    } else if (sig !== THINK_SIG) {   // no summary text, but the reasoning state is kept (like Anthropic's redacted thinking)
-      idx++; res.__emitted = true;
+      thinkOpen = false;
+    } else if (sig !== THINK_SIG) {
+      closeText();
+      idx++; res.__emitted = true; res.__content = true;
       T('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'redacted_thinking', data: sig } });
       T('content_block_stop', { type: 'content_block_stop', index: idx });
     }
+    think = ''; rawThink = ''; rItems.length = 0; sent = 0; cut = false;
   };
   const send = (t) => {
     if (!t) return; got = true; anyVisible = true; res.__content = true;
     if (up && up.onText) up.onText(t.length);
-    if (!textOpen) { closeThink(); idx++; textOpen = true; T('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'text', text: '' } }); }
+    closeThink();
+    if (!textOpen) { idx++; textOpen = true; T('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'text', text: '' } }); }
     T('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'text_delta', text: t } });
   };
   const textOut = (t) => {   // stop sequences for providers that cannot do it themselves (Responses API)
@@ -1095,17 +1234,24 @@ function emitter(res, model, rev, up) {
   const e = {
     get got() { return got; },
     think(t) { addThink(t); },
-    reasoningItem(it) { if (it && it.encrypted_content && canEchoR(model)) rItems.push({ id: it.id, encrypted_content: it.encrypted_content }); },
+    reasoningItem(it) {
+      if (rev.compact || !it?.encrypted_content || !canEchoR(model)) return;
+      const key = it.id || it.encrypted_content;
+      if (seenReasoning.has(key)) return;
+      seenReasoning.add(key);
+      rItems.push({ id: it.id, encrypted_content: it.encrypted_content });
+    },
     call(key) { let c = calls.get(key); if (!c) { c = { id: '', name: '', args: '' }; calls.set(key, c); } got = true; return c; },
     text(t) { if (!t || ended) return; const v = inline(t); if (v) textOut(v); },
     finish(stopReason, usage, truncated) {
       res.__usage = usage;
+      res.__startUsage = usage;
       if (itBuf) { const r = itBuf; itBuf = ''; if (itState === 'in') addThink(r); else textOut(r); }
       if (stops.length && hold && !stopHit) { const r = hold; hold = ''; send(r); }
       closeThink();
-      if (textOpen) { T('content_block_stop', { type: 'content_block_stop', index: idx }); textOpen = false; }
+      closeText();
       let sawTool = false; const seenCalls = new Set();
-      if (!stopHit) for (const key of [...calls.keys()].sort((a, b) => a - b)) {
+      if (!stopHit && !rev.compact) for (const key of [...calls.keys()].sort((a, b) => a - b)) {
         const c = calls.get(key);
         if (!c.name) continue;
         sawTool = true; anyVisible = true; idx++;
@@ -1118,9 +1264,10 @@ function emitter(res, model, rev, up) {
       }
       if (!anyVisible) { idx++; T('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'text', text: '' } }); T('content_block_stop', { type: 'content_block_stop', index: idx }); }
       const reason = stopHit ? 'stop_sequence' : sawTool ? 'tool_use' : stopReason;
-      T('message_delta', { type: 'message_delta', delta: { stop_reason: reason, stop_sequence: stopHit || null }, usage: anthropicUsage(usage) });
+      T('message_delta', { type: 'message_delta', delta: { stop_reason: reason, stop_sequence: stopHit || null }, usage: anthropicUsage(usage, res.__estimate) });
       T('message_stop', { type: 'message_stop' });
       res.end();
+      return reason;
     },
   };
   return e;
@@ -1142,8 +1289,8 @@ async function streamChat(up, res, model, rev) {
   const em = emitter(res, model, rev, up); let finish = null, usage = null;
   try {
     await eachSseData(up, (j) => {
-      if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
-      if (j.usage) usage = providerUsage(j.usage, 'chat');
+      if (j.error) throw providerError(j.error);
+      if (j.usage) res.__startUsage = usage = providerUsage(j.usage, 'chat');
       const ch = j.choices && j.choices[0]; if (!ch) return;
       const d = ch.delta || {};
       const rc = d.reasoning_content || d.reasoning; if (typeof rc === 'string') em.think(rc);
@@ -1158,47 +1305,81 @@ async function streamChat(up, res, model, rev) {
     });
   } catch (e) { throw streamError(up, e); }
   if (!em.got && !finish) throw new Error('Provider returned an empty response');
-  em.finish(CHAT_STOP[finish] || 'end_turn', usage, finish === 'length');
+  return em.finish(CHAT_STOP[finish] || 'end_turn', usage, finish === 'length');
 }
 
+const reasoningExhausted = () => Object.assign(new Error('Provider returned an empty response: the model used its whole output budget while thinking'), { reasoningExhausted: true });
+
 async function streamResponses(up, res, model, rev) {
-  const em = emitter(res, model, rev, up); let usage = null, status = null, finalOutput = null, sumStreamed = false, incompleteReason = '';
+  const em = emitter(res, model, rev, up);
+  const summaries = new Map(), texts = new Map();
+  let usage = null, status = null, finalResponse = null;
+  // Some gateways send only completed parts. A completed part repeats any earlier deltas.
+  const append = (parts, key, value, complete, emit) => {
+    if (typeof value !== 'string' || !value) return;
+    const prior = parts.get(key) || '';
+    const delta = complete ? (value.startsWith(prior) ? value.slice(prior.length) : '') : value;
+    if (!delta) return;
+    parts.set(key, prior + delta);
+    emit(delta, !prior);
+  };
+  const summary = (oi, si, value, complete) => append(summaries, `${oi}:${si}`, value, complete, (delta, first) => {
+    em.think((first && si > 0 ? '\n\n' : '') + delta);
+  });
+  const text = (oi, ci, value, complete) => append(texts, `${oi}:${ci}`, value, complete, em.text);
+  const call = (oi, it) => {
+    const c = em.call(oi);
+    c.id = it.call_id || it.id || c.id;
+    c.name = it.name || c.name;
+    if (it.arguments) c.args = it.arguments;
+  };
+  const item = (it, oi) => {
+    if (it?.type === 'reasoning') {
+      (it.summary || []).forEach((part, si) => summary(oi, si, part?.text, true));
+      em.reasoningItem(it);
+    } else if (it?.type === 'message') {
+      (it.content || []).forEach((part, ci) => {
+        if (part?.type === 'output_text' || part?.type === 'text') text(oi, ci, part.text, true);
+      });
+    } else if (it?.type === 'function_call') call(oi, it);
+  };
   try {
     await eachSseData(up, (j) => {
-      const oi = j.output_index == null ? 0 : j.output_index;
+      const oi = j.output_index ?? 0, si = j.summary_index ?? 0, ci = j.content_index ?? 0;
+      const rawUsage = j.response?.usage || j.usage;
+      if (rawUsage) res.__startUsage = usage = providerUsage(rawUsage, 'responses');
       switch (j.type) {
-        case 'response.output_text.delta': em.text(j.delta); break;
-        case 'response.reasoning_summary_text.delta': case 'response.reasoning_text.delta': sumStreamed = true; em.think(j.delta); break;
-        case 'response.reasoning_summary_part.added': if (j.summary_index > 0) em.think('\n\n'); break;
+        case 'response.output_text.delta': text(oi, ci, j.delta, false); break;
+        case 'response.output_text.done': text(oi, ci, j.text, true); break;
+        case 'response.reasoning_summary_text.delta': summary(oi, si, j.delta, false); break;
+        case 'response.reasoning_summary_text.done': summary(oi, si, j.text, true); break;
+        case 'response.reasoning_summary_part.added': case 'response.reasoning_summary_part.done':
+          summary(oi, si, j.part?.text, true); break;
+        case 'response.reasoning_text.delta':
+          if (!OPENAI_NAME.test(model)) summary(oi, j.content_index ?? si, j.delta, false);
+          break;
         case 'response.output_item.added':
-          if (j.item && j.item.type === 'function_call') { const c = em.call(oi); c.id = j.item.call_id || j.item.id || c.id; c.name = j.item.name || c.name; if (j.item.arguments) c.args = j.item.arguments; }
+          if (j.item?.type === 'function_call') call(oi, j.item);
           break;
         case 'response.function_call_arguments.delta': em.call(oi).args += j.delta || ''; break;
         case 'response.function_call_arguments.done': if (typeof j.arguments === 'string') em.call(oi).args = j.arguments; break;
-        case 'response.output_item.done':
-          if (j.item && j.item.type === 'reasoning') {
-            if (!sumStreamed) { const t = (j.item.summary || []).map((x) => (x && x.text) || '').filter(Boolean).join('\n\n'); if (t) em.think(t); }   // gateways that send the summary only at the end
-            em.reasoningItem(j.item); sumStreamed = false; break;
-          }
-          if (j.item && j.item.type === 'function_call') { const c = em.call(oi); c.id = j.item.call_id || j.item.id || c.id; c.name = j.item.name || c.name; if (j.item.arguments) c.args = j.item.arguments; }
-          break;
+        case 'response.output_item.done': item(j.item, oi); break;
         case 'response.completed': case 'response.incomplete':
-          if (j.response) { if (j.response.usage) usage = providerUsage(j.response.usage, 'responses'); status = j.response.status || (j.type === 'response.incomplete' ? 'incomplete' : 'completed'); finalOutput = j.response.output || null; incompleteReason = (j.response.incomplete_details && j.response.incomplete_details.reason) || ''; }
+          finalResponse = j.response;
+          status = finalResponse?.status || (j.type === 'response.incomplete' ? 'incomplete' : 'completed');
           break;
-        case 'response.failed': throw new Error((j.response && j.response.error && j.response.error.message) || 'Provider reported response.failed');
-        case 'error': throw new Error(j.message || (j.error && j.error.message) || JSON.stringify(j));
+        case 'response.failed': throw providerError(j.response?.error, 'Provider reported response.failed');
+        case 'error': throw providerError(j.error || j);
         default: break;
       }
     });
   } catch (e) { throw streamError(up, e); }
-  if (!em.got && finalOutput) {   // gateways that only send the final object
-    for (const it of finalOutput) if (it && it.type === 'reasoning') { const t = (it.summary || []).map((x) => (x && x.text) || '').filter(Boolean).join('\n\n'); if (t) em.think(t); em.reasoningItem(it); }
-    const msg = fromResponses({ output: finalOutput, status }, model, rev);
-    for (const b of msg.content) { if (b.type === 'thinking' || b.type === 'redacted_thinking') continue; if (b.type === 'text') em.text(b.text); else { const c = em.call(1000 + Math.random()); c.id = b.id; c.name = rev.has(b.name) ? toSafeName(b.name) : b.name; c.args = JSON.stringify(b.input); } }
-  }
-  if (!em.got && status === 'incomplete' && incompleteReason !== 'content_filter') { const e = new Error('Provider returned an empty response: the model used its whole output budget while thinking'); e.reasoningExhausted = true; throw e; }
+  (finalResponse?.output || []).forEach(item);
+  if (!texts.size) em.text(finalResponse?.output_text);
+  const refusal = status === 'incomplete' && finalResponse?.incomplete_details?.reason === 'content_filter';
+  if (!em.got && !res.__content && status === 'incomplete' && !refusal) throw reasoningExhausted();
   if (!em.got && !status) throw new Error('Provider returned an empty response');
-  em.finish(status === 'incomplete' ? (incompleteReason === 'content_filter' ? 'refusal' : 'max_tokens') : 'end_turn', usage, status === 'incomplete' && incompleteReason !== 'content_filter');
+  return em.finish(refusal ? 'refusal' : status === 'incomplete' ? 'max_tokens' : 'end_turn', usage, status === 'incomplete' && !refusal);
 }
 
 const withUsage = (msg, u) => { Object.defineProperty(msg, '__usage', { value: u, enumerable: false }); return msg; };   // raw numbers for cost tracking, never sent to Claude Code
@@ -1206,7 +1387,7 @@ function fromChat(j, model, rev) {
   const ch = (j.choices && j.choices[0]) || {}, m = ch.message || {}, content = [];
   { const rc = m.reasoning_content || m.reasoning; if (typeof rc === 'string' && rc.trim()) content.push(...thinkBlocks(rc, rev.echoChat ? { m: model, c: rc } : null, rev)); }
   if (typeof m.content === 'string' && m.content) content.push({ type: 'text', text: m.content });
-  for (const tc of m.tool_calls || []) { const fn = tc.function || {}, fc = finalizeCall(fn.name, fn.arguments, rev, false, false); content.push({ type: 'tool_use', id: tc.id || genId('toolu_'), name: fc.name, input: fc.input }); }
+  if (!rev.compact) for (const tc of m.tool_calls || []) { const fn = tc.function || {}, fc = finalizeCall(fn.name, fn.arguments, rev, false, false); content.push({ type: 'tool_use', id: tc.id || genId('toolu_'), name: fc.name, input: fc.input }); }
   if (!content.some((c) => c.type === 'text' || c.type === 'tool_use')) content.push({ type: 'text', text: '' });
   const usage = providerUsage(j.usage, 'chat');
   return withUsage({ id: genId('msg_'), type: 'message', role: 'assistant', model, content, stop_reason: content.some((c) => c.type === 'tool_use') ? 'tool_use' : CHAT_STOP[ch.finish_reason] || 'end_turn', stop_sequence: null, usage: anthropicUsage(usage) }, usage);
@@ -1216,16 +1397,18 @@ function fromResponses(j, model, rev) {
   for (const it of j.output || []) {
     if (it.type === 'reasoning') { const t = (it.summary || []).map((x) => (x && x.text) || '').filter(Boolean).join('\n\n'); content.push(...thinkBlocks(t, it.encrypted_content && canEchoR(model) ? { m: model, r: [{ id: it.id, encrypted_content: it.encrypted_content }] } : null, rev)); }
     else if (it.type === 'message') { const t = (it.content || []).filter((c) => c.type === 'output_text' || c.type === 'text').map((c) => c.text || '').join(''); if (t) content.push({ type: 'text', text: t }); }
-    else if (it.type === 'function_call') { const fc = finalizeCall(it.name, it.arguments, rev, false, false); content.push({ type: 'tool_use', id: it.call_id || it.id || genId('toolu_'), name: fc.name, input: fc.input }); }
+    else if (it.type === 'function_call' && !rev.compact) { const fc = finalizeCall(it.name, it.arguments, rev, false, false); content.push({ type: 'tool_use', id: it.call_id || it.id || genId('toolu_'), name: fc.name, input: fc.input }); }
   }
-  if (!content.length && typeof j.output_text === 'string' && j.output_text) content.push({ type: 'text', text: j.output_text });
+  if (!content.some((c) => c.type === 'text') && typeof j.output_text === 'string' && j.output_text) content.push({ type: 'text', text: j.output_text });
   if (!content.some((c) => c.type === 'text' || c.type === 'tool_use')) content.push({ type: 'text', text: '' });
   const usage = providerUsage(j.usage, 'responses');
-  return withUsage({ id: genId('msg_'), type: 'message', role: 'assistant', model, content, stop_reason: content.some((c) => c.type === 'tool_use') ? 'tool_use' : j.status === 'incomplete' ? 'max_tokens' : 'end_turn', stop_sequence: null, usage: anthropicUsage(usage) }, usage);
+  const refusal = j.status === 'incomplete' && j.incomplete_details?.reason === 'content_filter';
+  return withUsage({ id: genId('msg_'), type: 'message', role: 'assistant', model, content, stop_reason: content.some((c) => c.type === 'tool_use') ? 'tool_use' : refusal ? 'refusal' : j.status === 'incomplete' ? 'max_tokens' : 'end_turn', stop_sequence: null, usage: anthropicUsage(usage) }, usage);
 }
 
 function emitMessage(res, msg) {   // complete message -> SSE (provider answered without streaming)
   res.__model = msg.model;
+  res.__startUsage = msg.__usage ?? { in: msg.usage.input_tokens + (msg.usage.cache_read_input_tokens ?? 0), cached: msg.usage.cache_read_input_tokens };
   msg.content.forEach((b, i) => {
     if (b.type === 'thinking') {
       sse(res, 'content_block_start', { type: 'content_block_start', index: i, content_block: { type: 'thinking', thinking: '', signature: '' } });
@@ -1292,7 +1475,7 @@ function logResult(st) {
   const secs = ((Date.now() - st.t0) / 1000).toFixed(1) + 's';
   const input = st.usage?.in ?? `~${fmtK(st.est)}`;
   const output = st.usage?.out == null ? '' : ` output=${st.usage.out} tok`;
-  logL(out, `${('#' + st.id).padEnd(4)} ${st.model}  msgs=${st.msgs} tools=${st.tools} input=${input} tok${output}  ${secs.padStart(7)}${st.cacheTxt ? '  ' + st.cacheTxt : ''}${extra.length ? '  ' + extra.join(', ') : ''}`);
+  logL(out, `${('#' + st.id).padEnd(4)} ${st.model}${st.compact ? '  compact' : ''}  msgs=${st.msgs} tools=${st.tools} input=${input} tok${output}  ${secs.padStart(7)}${st.cacheTxt ? '  ' + st.cacheTxt : ''}${extra.length ? '  ' + extra.join(', ') : ''}`);
 }
 
 const MODEL_ERR_RE = /model[^.]{0,60}(not found|does not exist|doesn't exist|unknown|invalid|unsupported|not supported|not available|unavailable|no access|not allowed)|(unknown|invalid|unsupported|no such|unrecognized)\s+model|no available (channel|provider)/i;
@@ -1304,16 +1487,18 @@ async function handleMessages(req, res) {
     S.reqs++; S.ok++; return wantsStream ? emitMessage(res, q) : sendJson(res, 200, q);
   }
   const id = ++S.seq, t0 = Date.now();
-  const est = Math.round(JSON.stringify(built.resp).length / 3.7);
+  const estimate = estimateInput(built, sess), est = estimate.tokens;
   const heavy = cfg.heavyTokens > 0 && est > cfg.heavyTokens;   // optional ("heavy <tokens>"), off by default
   S.reqs++;
+  if (built.compact) S.compaction.requests++;
   if (S.active === 0 && Date.now() - S.lastUse > 30000) recycleAgents(true);   // never reuse connections that sat idle (stale sockets)
   const ac = new AbortController();
-  const st = { id, t0, model: built.model, phase: 'queued', tPhase: t0, nextBeat: t0 + 20000, lastEvent: t0, bytes: 0, chars: 0, est, heavy, msgs: built.chat.messages.length, tools: (built.chat.tools || []).length, ac, att: null, cancelled: false, watch: false, wd: '', wdCount: 0, silenceMs: 0, res, rl: 0, retries: 0, why: '', note: '', outcome: '', single: false, fb: 0 };
+  const st = { id, t0, model: built.model, phase: 'queued', tPhase: t0, nextBeat: t0 + 20000, lastEvent: t0, bytes: 0, chars: 0, estimate, est, estimateMode: S.apiMode, estimatedModel: built.model, heavy, compact: built.compact, msgs: built.chat.messages.length, tools: (built.chat.tools || []).length, ac, att: null, cancelled: false, watch: false, wd: '', wdCount: 0, silenceMs: 0, res, rl: 0, retries: 0, why: '', note: '', outcome: '', single: false, fb: 0 };
   REQ.set(id, st);
   const setPhase = (p) => { st.phase = p; st.tPhase = Date.now(); };
   res.on('close', () => { if (!res.writableEnded) ac.abort(); });
-  let beat = null;   // v4: after a few seconds start the stream and send "ping" events like the real Anthropic API, so long thinking / big file writes never look dead to Claude Code
+  let beat = null;
+  res.__estimate = est;
   if (wantsStream) { res.__model = built.model; beat = setInterval(() => { try { if (res.writableEnded || res.destroyed) return; if (Date.now() - t0 >= cfg.earlySec * 1000) sse(res, 'ping', { type: 'ping' }); } catch (_) { /* closed */ } }, cfg.pingSec * 1000); }
   const ctx = { ac, clientReq: req, st, setPhase };
   if (cfg.debug) info(`#${id} -> ${built.model} [${S.apiMode}] stream=${wantsStream} msgs=${st.msgs} tools=${st.tools} ~${fmtK(est)} tokens`);
@@ -1336,12 +1521,13 @@ async function handleMessages(req, res) {
         if (r.aborted) return bail();
         if (r.error) {
           let { status, message } = r.error;
-          if (!res.__emitted && (status >= 500 || status === 404 || (status === 429 && /model/i.test(message)) || (status === 400 && MODEL_ERR_RE.test(message)))) {   // plain rate limits are waited out, never answered by another model (its cache is cold = costs more)
+          if (!res.__emitted && !/^prompt is too long/i.test(message) && (status >= 500 || status === 404 || (status === 429 && /model/i.test(message)) || (status === 400 && MODEL_ERR_RE.test(message)))) {
             const nm = fbList(built.model)[0];
             if (nm) {   // astra down or unknown -> sol; remember it so the next requests skip it for a while
               const prev = built.model; st.fb++;
               S.bad[prev] = Date.now() + (status === 404 || status === 400 ? 300000 : 30000);
               built.model = nm; built.chat.model = nm; built.resp.model = nm; built.echoOff = true; st.model = nm;
+              built.rev.echoChat = echoChatFor(nm); built.rev.inlineThink = cfg.inlineThink && !OPENAI_NAME.test(nm);
               warn(`#${id} ${prev} failed (${status}) - trying fallback model ${nm} (it starts without cached context, so this request costs more)`); st.retries++; st.why = 'fallback model'; continue;
             }
           }
@@ -1355,31 +1541,55 @@ async function handleMessages(req, res) {
         r.res.onText = (n) => { st.chars += n; };
         r.res.onEvent = () => { st.lastEvent = Date.now(); if (st.phase === 'waiting') setPhase('receiving'); };
         const ctype = r.res.headers.get('content-type') || '';
-        let used = null;
+        let used, stopReason, thinkingChars;
         if (/text\/event-stream/i.test(ctype)) {
           const target = wantsStream ? res : makeSink();
-          await (r.mode === 'responses' ? streamResponses : streamChat)(r.res, target, r.model, built.rev);
+          target.__estimate = st.est;
+          stopReason = await (r.mode === 'responses' ? streamResponses : streamChat)(r.res, target, r.model, built.rev);
           used = target.__usage || null;
+          thinkingChars = target.__thinkingChars || 0;
           if (!wantsStream) sendJson(res, 200, target.message());
         } else {
           const t = await r.res.text();
           let j; try { j = JSON.parse(t); } catch (_) { throw new Error('unreadable reply from the provider: ' + t.slice(0, 120)); }
-          if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
+          if (j.error || j.status === 'failed') throw providerError(j.error);
           const msg = (r.mode === 'responses' ? fromResponses : fromChat)(j, r.model, built.rev);
           used = msg.__usage || null;
+          msg.usage = anthropicUsage(used, st.est);
+          stopReason = msg.stop_reason;
+          st.chars = msg.content.reduce((total, b) => total + (b.type === 'text' ? b.text.length : 0), 0);
+          thinkingChars = msg.content.reduce((total, b) => total + (b.type === 'thinking' ? b.thinking.length : 0), 0);
+          if (r.mode === 'responses' && stopReason === 'max_tokens' && !st.chars && !thinkingChars) throw reasoningExhausted();
           if (wantsStream) emitMessage(res, msg); else sendJson(res, 200, msg);
         }
         st.model = r.model;
         st.usage = used;
         st.outcome = 'OK'; S.ok++; noteSuccess(r.streaming);
-        account(st, built, sess, used);
+        account(st, built, sess, used, r.mode);
+        if (built.compact) {
+          st.summaryReady = st.chars > 0 && (stopReason === 'end_turn' || stopReason === 'stop_sequence');
+          if (st.summaryReady) S.compaction.completed++;
+        } else if (!built.light && id >= (sess.context?.request || 0)) {
+          sess.context = { input: used?.in ?? st.est, reported: used?.in != null, request: id };
+          const reasoning = { model: r.model, api: r.mode, effort: st.effort, requested: st.summary, chars: thinkingChars, tokens: used?.reasoning ?? null };
+          if (id >= (S.lastReasoning?.request || 0)) S.lastReasoning = { ...reasoning, request: id };
+        }
         return;
       } catch (e) {
         if (ac.signal.aborted) return bail();
         const msg = st.wd || e.message || String(e); st.wd = '';
         if (r && r.streaming && STREAM_FAIL_RE.test(msg)) noteStreamFail();
         const rate = /rate limit|too many requests/i.test(msg);
-        if (e.reasoningExhausted) { built.effortDrop = (built.effortDrop || 0) + 1; st.why = 'thinking used all output tokens - retrying with less effort'; }
+        if (e.status === 400) { fail(msg); return sendError(res, 400, msg); }
+        if (e.reasoningExhausted) {
+          const lower = { high: 'medium', medium: 'low' }[st.effort];
+          if (lower && !res.__content && tryN < cfg.retries) {
+            built.retryEffort = lower;
+            st.retries++; st.why = 'reasoning used the output budget';
+            continue;
+          }
+          fail(msg); return sendError(res, 502, msg);
+        }
         if (!res.__content && TEMP_RE.test(msg) && tryN < (rate ? 8 : cfg.retries)) {
           const m = /(\d+)\s*(?:s\b|sec)/i.exec(msg);
           const d = rate ? (m ? Math.max(+m[1] + 1, 3) * 1000 : rateDelay(tryN)) : Math.min(4000 * 2 ** tryN, 30000);
@@ -1392,7 +1602,17 @@ async function handleMessages(req, res) {
         return sendError(res, rate ? 429 : 502, msg);
       } finally { st.watch = false; release(); if (relHeavy) relHeavy(); }
     }
-  } finally { if (beat) clearInterval(beat); S.active--; sess.run--; S.lastUse = Date.now(); REQ.delete(id); logResult(st); }
+  } finally {
+    if (beat) clearInterval(beat);
+    S.active--; sess.run--; S.lastUse = Date.now(); REQ.delete(id);
+    if (built.compact) {
+      const compact = { chat: sess.n, request: id, completed: !!st.summaryReady, at: new Date().toISOString() };
+      if (id >= (S.compaction.last?.request || 0)) S.compaction.last = compact;
+      if (id >= (sess.lastCompact?.request || 0)) sess.lastCompact = compact;
+      if (!st.summaryReady && st.outcome === 'OK') st.note = 'compaction summary incomplete';
+    }
+    logResult(st);
+  }
 }
 
 /* ---- "still working" summary (ONE line for all slow requests) + silence watchdog ---- */
@@ -1465,13 +1685,16 @@ const HELP = [
 
 function statusText() {
   const now = Date.now(), up = Math.round((now - S.started) / 60000), pause = Math.max(0, Math.round((S.pauseUntil - now) / 1000));
+  const costs = [...COST.values()], known = costs.filter((c) => c.knownReqs);
+  const partial = S.usageUnreported > 0 || costs.some((c) => c.pricedReqs < c.reqs);
   return [
     `claude-gpt-proxy v${VERSION} rev ${REV}  up ${up} min  running=${S.active}  waiting-in-line=${gate.q.length + heavyGate.q.length}`,
     `provider : ${S.apiMode === 'responses' ? cfg.respUrl : cfg.chatUrl}   api=${cfg.api}(now ${S.apiMode})`,
     `model    : ${cfg.model}   sol=${cfg.aliases.sol} astra=${cfg.aliases.astra}   slots: haiku=${cfg.slots.haiku} sonnet=${cfg.slots.sonnet} opus=${cfg.slots.opus} fable=${cfg.slots.fable}   list=${cfg.models.join(', ')}`,
     `stream   : setting=${cfg.stream}  provider-now=${upstreamStreaming() ? 'stream' : 'single'}${S.fallback ? '  (auto-fallback active, returns when stable)' : ''}`,
-    `cache    : key=${cfg.cacheKey && !S.noCacheKey ? 'on' : 'off'}  misses=${[...COST.values()].reduce((a, c) => a + c.misses, 0)}  spent~${money([...COST.values()].reduce((a, c) => a + c.usd, 0))} (type cost)`,
+    `cache    : key=${cfg.cacheKey && !S.noCacheKey ? 'on' : 'off'}  misses=${costs.reduce((a, c) => a + c.misses, 0)}  est. spend=${known.length ? (partial ? 'partial ' : '') + money(known.reduce((a, c) => a + c.knownUsd, 0)) : 'unavailable'} (type cost)`,
     `requests : total=${S.reqs} ok=${S.ok} failed=${S.fail}   network-fails-in-a-row=${S.netFails}   pool-resets=${S.resets}`,
+    `compact  : default window=${cfg.autoCompactWindow} of ${cfg.contextWindow} context tokens  summaries=${S.compaction.completed}/${S.compaction.requests}`,
     `routing  : keys=${cfg.apiKeys.length}  fallbacks=${cfg.fallbackModels.join(',') || 'none'}  tiers=${Object.keys(cfg.tiers).join(',') || 'none'}  verbosity=${cfg.verbosity}  rpm=${cfg.rpm || 'off'}  trim-results>${cfg.maxToolResultChars || 'off'} chars`,
     `limits   : maxOutputCap=${S.maxOutCap || 'none'}  retries=${cfg.retries}  concurrency=${cfg.concurrency}  large-first>${cfg.heavyTokens || 'off'}  cooldown=${pause}s`,
     `watchdog : silence=${cfg.silenceSec || 'off'}s  wait-summary=${cfg.progressSec || 'off'}s  idle-timeout=${cfg.idleSec}s`,
@@ -1493,10 +1716,10 @@ function banner() {
   console.log(`Provider : ${S.apiMode === 'responses' ? cfg.respUrl : cfg.chatUrl}   (api: ${cfg.api})`);
   console.log(`Model    : ${cfg.model}${cfg.smallModel !== cfg.model ? '   small: ' + cfg.smallModel : ''}   Stream: ${cfg.stream}   Concurrency: ${cfg.concurrency}`);
   if (/^claude/i.test(cfg.model)) console.log('WARNING: the model name is a Claude name; set ANTHROPIC_MODEL to a GPT model.');
-  console.log(`Effort   : ${cfg.effort} (cap ${cfg.maxEffort})   Thinking: ${cfg.thinking}   Behavior: ${cfg.behavior}   Context window reported: ${cfg.contextWindow}   Keep-alive ping: ${cfg.pingSec}s`);
+  console.log(`Effort   : ${cfg.effort} (cap ${cfg.maxEffort})   Thinking: ${cfg.thinking}   Context: ${cfg.contextWindow}   Auto-compaction window: ${cfg.autoCompactWindow}`);
   console.log(`Routing  : sol=${cfg.aliases.sol}  astra=${cfg.aliases.astra}  haiku/sonnet -> ${cfg.slots.sonnet}  opus/fable -> ${cfg.slots.opus}  settings sync ${cfg.syncSettings ? 'on' : 'off'}`);
   console.log(`Fairness : ${cfg.concurrency} requests at a time (up to ${cfg.maxConcurrency} so every chat always gets one); chats take turns, short side requests first`);
-  console.log('Type  help  for commands (requests, cancel, logs, clear, refresh, stream ...)\n');
+  console.log('Type help for commands. Press Ctrl+C to stop.\n');
 }
 function refresh(hard) {
   let reloaded = 'settings reloaded';
@@ -1560,7 +1783,7 @@ function command(line) {
       cfg.api = a; S.apiMode = a === 'chat' ? 'chat' : 'responses'; return `API: ${a} (using ${S.apiMode})`;
     case 'effort':
       if (!['auto', 'client', 'low', 'medium', 'high', 'off'].includes(a)) return `effort is ${cfg.effort} (cap ${cfg.maxEffort}). Use: effort auto | client | low | medium | high | off`;
-      cfg.effort = a; S.noReasoning = false; S.badSummary.clear(); S.noVerbosity = false; return `Reasoning effort: ${a}`;
+      cfg.effort = a; S.noReasoning.clear(); S.noEffort.clear(); S.badSummary.clear(); S.noVerbosity = false; return `Reasoning effort: ${a}`;
     case 'models': return modelsText();
     case 'model': return modelCommand(rest);
     case 'progress': return setNum('Progress lines every (s)', a, 'progressSec', 'Use: progress <seconds> | off');
@@ -1635,8 +1858,20 @@ function uiHtml() {
   try { const f = [path.join(__dirname, 'ui.html'), path.join(path.dirname(CONFIG_FILE), 'ui.html')].find((x) => fs.existsSync(x)), m = fs.statSync(f).mtimeMs; if (uiCache.t !== m) uiCache = { t: m, html: fs.readFileSync(f, 'utf8') }; return uiCache.html; } catch (_) { return '<!doctype html><title>Claude Code Proxy</title><body style="font-family:sans-serif;background:#111;color:#eee;padding:30px"><h1>Claude Code Proxy</h1><p>Running (v' + VERSION + '). ui.html was not found next to the proxy, so the dashboard page is missing. The proxy itself works.</p><p><a style="color:#7aa2ff" href="/api/state">/api/state</a></p>'; }
 }
 function uiState() {
-  const now = Date.now(), cost = [...COST.entries()].map(([model, c]) => ({ model, reqs: c.reqs, in: c.in, cached: c.cached, cacheUnreported: c.cacheUnreported, out: c.out, usd: c.usd, priced: c.priced, misses: c.misses }));
+  const now = Date.now(), cost = [...COST.entries()].map(([model, c]) => ({
+    model, reqs: c.reqs, in: c.in, cached: c.cached, cacheUnreported: c.cacheUnreported, out: c.out, reasoning: c.reasoning,
+    usd: c.priced ? c.usd : null, priced: c.priced, pricedReqs: c.pricedReqs, pricingNote: c.pricingNote || '', misses: c.misses,
+    knownUsd: c.knownReqs ? c.knownUsd : null,
+  }));
   const base = `http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}`;
+  const chats = [...SESS.values()].sort((a, b) => a.n - b.n).map((x) => ({
+    n: x.n, model: x.model || x.lastName || '-', run: x.run, reqs: x.reqs, idle: Math.round((now - x.last) / 1000),
+    cwd: x.cwd || '', context: x.context || null, lastCompact: x.lastCompact || null,
+  }));
+  const running = [...REQ.values()].map((r) => ({
+    id: r.id, chat: r.sess?.n || 0, model: r.model, msgs: r.msgs, est: r.est, compact: r.compact,
+    secs: Math.round((now - r.t0) / 1000), phase: stripAnsi(phaseText(r, now)),
+  }));
   return {
     name: 'Claude Code Proxy', version: VERSION, rev: REV, upMin: Math.round((now - S.started) / 60000), pauseSec: Math.max(0, Math.round((S.pauseUntil - now) / 1000)),
     totals: { reqs: S.reqs, ok: S.ok, fail: S.fail }, lastError: S.lastError || '', waiting: gate.q.length + heavyGate.q.length,
@@ -1644,11 +1879,12 @@ function uiState() {
     model: cfg.model, aliases: cfg.aliases, slots: cfg.slots, models: cfg.models, fallbacks: cfg.fallbackModels || [], keys: cfg.apiKeys.length,
     effort: cfg.effort, maxEffort: cfg.maxEffort, thinking: cfg.thinking, behavior: cfg.behavior,
     features: { echoReasoning: cfg.echoReasoning !== 'off', thinkLive: cfg.thinkLive, passthrough: cfg.passthrough, inlineThink: cfg.inlineThink, cacheKey: !!cfg.cacheKey },
-    learned: { noReasoning: S.noReasoning, noEcho: S.noEcho, noChatEcho: S.noChatEcho, noParallel: S.noParallel, noIncModels: [...S.noInc], noCacheKey: !!S.noCacheKey, tokenParam: S.tokenParam, maxOutCap: S.maxOutCap || 0 },
-    running: [...REQ.values()].map((r) => ({ id: r.id, chat: r.sess ? r.sess.n : 0, model: r.model, msgs: r.msgs, est: r.est, secs: Math.round((now - r.t0) / 1000), phase: stripAnsi(phaseText(r, now)) })),
-    chats: [...SESS.values()].sort((a, b) => a.n - b.n).map((x) => ({ n: x.n, model: x.model || x.lastName || '-', run: x.run, reqs: x.reqs, idle: Math.round((now - x.last) / 1000), cwd: x.cwd || '' })),
-    modelCheck: S.modelCheck || 'checking…', cost, log: RING.slice(-150).map(stripAnsi),
-    snippet: { env: { ANTHROPIC_BASE_URL: base, ANTHROPIC_AUTH_TOKEN: 'proxy-local', ANTHROPIC_MODEL: cfg.model, ANTHROPIC_DEFAULT_HAIKU_MODEL: cfg.model, ANTHROPIC_DEFAULT_SONNET_MODEL: cfg.model, ANTHROPIC_DEFAULT_OPUS_MODEL: cfg.model, CLAUDE_CODE_SUBAGENT_MODEL: cfg.model, API_TIMEOUT_MS: '900000' }, model: cfg.model },
+    learned: { noReasoning: [...S.noReasoning], noEffort: [...S.noEffort], noEcho: S.noEcho, noChatEcho: S.noChatEcho, noParallel: S.noParallel, noIncModels: [...S.noInc], noCacheKey: !!S.noCacheKey, tokenParam: S.tokenParam, maxOutCap: S.maxOutCap || 0 },
+    running, chats, lastReasoning: S.lastReasoning, usageUnreported: S.usageUnreported,
+    compaction: { ...S.compaction, contextWindow: cfg.contextWindow, window: cfg.autoCompactWindow, active: running.filter((r) => r.compact).length },
+    modelCheck: S.modelCheck || (cfg.modelCheck ? 'Checking…' : 'Disabled'), cost, prices: cfg.prices,
+    recent: RECENT.slice().reverse(), log: RING.slice(-150).map(stripAnsi),
+    snippet: { env: { ANTHROPIC_BASE_URL: base, ANTHROPIC_AUTH_TOKEN: 'proxy-local', ANTHROPIC_MODEL: cfg.model, ANTHROPIC_DEFAULT_HAIKU_MODEL: cfg.model, ANTHROPIC_DEFAULT_SONNET_MODEL: cfg.model, ANTHROPIC_DEFAULT_OPUS_MODEL: cfg.model, CLAUDE_CODE_SUBAGENT_MODEL: cfg.model, CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(cfg.autoCompactWindow), API_TIMEOUT_MS: '900000' }, model: cfg.model },
   };
 }
 const UI_COMMANDS = /^(models|refresh|cancel|stream|thinking|effort|verbosity|behavior|doctor|cost|status|requests|cache|chats)\b/i;
@@ -1682,7 +1918,14 @@ const server = http.createServer(async (req, res) => {
     if (cfg.ui && req.method === 'POST' && p === '/api/command') { if (!isLocal(req)) return sendError(res, 403, 'local only'); return await uiCommand(req, res); }
     if (req.method === 'GET' && (p === '/' || p === '/health')) return sendJson(res, 200, { ok: true, version: VERSION, api: S.apiMode, model: cfg.model, models: cfg.models, active: S.active });
     if (req.method === 'GET' && p.startsWith('/v1/models')) return sendJson(res, 200, { data: cfg.models.map((id) => ({ type: 'model', id, display_name: id, created_at: '2025-01-01T00:00:00Z', max_input_tokens: cfg.contextWindow, max_tokens: 32000, context_window: cfg.contextWindow })), has_more: false, first_id: cfg.models[0], last_id: cfg.models[cfg.models.length - 1] });
-    if (req.method === 'POST' && p === '/v1/messages/count_tokens') { const b = JSON.parse((await readBody(req)) || '{}'); return sendJson(res, 200, { input_tokens: Math.ceil(JSON.stringify([b.system, b.messages, b.tools]).length / 3.7) }); }
+    if (req.method === 'POST' && p === '/v1/messages/count_tokens') {
+      let b; try { b = JSON.parse(await readBody(req)); } catch (_) { return sendError(res, 400, 'expected a JSON message request'); }
+      if (!b || typeof b !== 'object' || !Array.isArray(b.messages) || (b.tools != null && !Array.isArray(b.tools))) {
+        return sendError(res, 400, 'messages and any tools must be arrays');
+      }
+      const sess = SESS.get(sessionKey(req, b).key);
+      return sendJson(res, 200, { input_tokens: estimateInput(buildRequest(b, sess, true), sess).tokens });
+    }
     if (req.method === 'POST' && p === '/v1/messages') return await handleMessages(req, res);
     return sendError(res, 404, `Not found: ${req.method} ${p}`);
   } catch (e) {
@@ -1695,9 +1938,14 @@ server.on('clientError', (e, socket) => { if (socket.writable) socket.end('HTTP/
 
 function shutdown(code) { try { server.close(); agents.http.destroy(); agents.https.destroy(); } catch (_) { /* ignore */ } process.exit(code); }
 process.on('SIGINT', () => shutdown(0));
+process.on('SIGTERM', () => shutdown(0));
 process.on('uncaughtException', (e) => { warn('internal error (kept running): ' + (e.stack || e.message)); });
 process.on('unhandledRejection', (e) => { warn('internal error (kept running): ' + (e && (e.stack || e.message || e))); });
 server.on('error', (e) => { console.error(e.code === 'EADDRINUSE' ? `ERROR: port ${PORT} is already in use. Close the other proxy window first.` : 'ERROR: ' + e.message); process.exit(2); });
 
 server.listen(PORT, HOST, () => { banner(); setTimeout(() => { startupModelCheck().catch(() => {}); }, 300); if (cfg.ui && cfg.openUi && process.stdin.isTTY) openBrowser(`http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}/ui`); });
-if (process.stdin.isTTY) readline.createInterface({ input: process.stdin }).on('line', (l) => { Promise.resolve(command(l)).then((out) => { if (out) console.log(out); }); });
+if (process.stdin.isTTY) {
+  readline.createInterface({ input: process.stdin })
+    .on('SIGINT', () => shutdown(0))
+    .on('line', (l) => { Promise.resolve(command(l)).then((out) => { if (out) console.log(out); }); });
+}

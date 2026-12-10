@@ -22,19 +22,21 @@ claude-proxy start
 
 Press Enter at each prompt to reuse the saved values. Matching config and Claude Code settings stay as they are. When provider details change, the command saves them and restarts a running proxy.
 
-Use `claude-proxy status` to check the server, `claude-proxy stop` to stop it, or `claude-proxy help` for more commands. Use `claude-proxy start --no-prompt --background` for a previously configured unattended launch.
+Use `claude-proxy start --no-prompt --here` to run in the current terminal and press **Ctrl+C** there to stop it. Use `claude-proxy status` to check the server or `claude-proxy stop` to stop it from another terminal. Use `claude-proxy start --no-prompt --background` for an unattended launch. Open the dashboard via `claude-proxy ui` or at [http://127.0.0.1:8787/ui](http://127.0.0.1:8787/ui). The dashboard shows request activity, pricing coverage, provider controls, and copyable setup commands.
 
 If model discovery returns HTTP 401, the provider rejected the credential for its model-list endpoint. Enter an active API key issued for your provider base URL. You can enter the exact model ID from the provider dashboard if it does not supply a list.
 
 ## View reasoning in Claude Code
 
-Press **Ctrl+O** in Claude Code to open verbose mode and see the reasoning your provider sends. The proxy requests a reasoning summary on normal Responses API calls and streams the full visible reasoning as it arrives. The text available here depends on the model and provider.
+Press **Ctrl+O** in Claude Code to toggle the verbose transcript and reveal thinking summaries while keeping the normal view compact. The proxy streams summaries as they arrive and also accepts summaries sent at the end. The dashboard shows whether the latest request delivered a summary and how many reasoning tokens the provider reported.
 
 If you use an older config with custom thinking options, set `thinkLive` to `true`, `thinkLiveMinChars` to `0`, and your tier's `thinkStyle` and `thinkChars` to `"full"` and `0` for live display without shortening.
 
 ## Compaction in Claude Code
 
-Run `/compact` in Claude Code to summarize the conversation and continue in the same session. Claude Code also compacts automatically as it approaches its configured context limit. Use `/context` to see the token count Claude Code uses.
+Run `/compact` in Claude Code to summarize the conversation and continue in the same session. Claude Code also requests a summary as it approaches its auto-compaction window. It reserves room for the summary and replaces the older conversation with the resulting text.
+
+Launch with `claude-proxy claude` or `claude-gpt` from your project folder to use the proxy's compaction defaults. The launcher and settings command set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to 120,000 by default, capped by `contextWindow` in `proxy.config.json`. Claude Code uses this cap to trigger recovery for GPT models when it needs to make room for the next answer. Set `autoCompactWindow` in the proxy config to choose another default. Existing Claude Code context and compaction settings take precedence. Restart Claude Code after upgrading to pick up the cap. The dashboard shows the proxy default and the latest compaction results for each chat.
 
 ## Token usage and spend
 
@@ -42,7 +44,9 @@ The local dashboard and completed request logs use the provider's reported token
 
 The default AgentRouter estimate for `gpt-6.2-sol` uses its public default-group rates of $4 per million input tokens and $20 per million output tokens. [Model pricing](https://agentrouter.org/api/pricing) · [Credit conversion](https://agentrouter.org/api/status)
 
-Use `prices` in `proxy.config.json` to set a model's rates for your account. Set `in` and `out` in USD per million tokens and `cache` to the fraction of the input rate charged for a cached token. The estimate uses the full input rate when cache pricing or usage is unavailable. Your provider account shows the actual credits charged.
+AgentRouter's public rates omit the cached-input price. In that case the dashboard and request log show a partial estimate from uncached input and output. If the provider omits the cache breakdown, the partial estimate includes only output. The dashboard reports how many requests it fully priced. Your provider account shows the actual credits charged.
+
+Use `prices` in `proxy.config.json` to set a model's rates for your account. Set `in` and `out` in USD per million tokens and `cache` to the fraction of the input rate charged for a cached token. Select **Reload config** in the dashboard to apply the rates to new requests. Local totals cover the current proxy run or the time since the last usage reset.
 
 ## Uninstall
 

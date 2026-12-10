@@ -8,19 +8,26 @@ function responses(req, res, b) {
   const m = state.mode;
   if (m.rejectInclude && b.include) { res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: "Unknown parameter: 'include' (encrypted_content not supported)" } })); }
   if (m.rejectReasoningInput && (b.input || []).some((x) => x.type === 'reasoning')) { res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'Invalid reasoning item: could not decrypt rs_1' } })); }
+  if (m.rejectEffort && b.reasoning?.effort) { res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: "Unsupported parameter: 'reasoning.effort'" } })); }
+  if (m.contextError) { res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { code: 'context_length_exceeded', message: 'Input exceeded the model limit.' } })); }
   const usage = { input_tokens: 120, output_tokens: 40,
-    input_tokens_details: m.omitCacheUsage ? undefined : { cached_tokens: 100 } };
+    input_tokens_details: m.omitCacheUsage ? undefined : { cached_tokens: 100 }, output_tokens_details: { reasoning_tokens: 28 } };
   if (m.singleReply) {
     res.writeHead(200, { 'content-type': 'application/json' });
     return res.end(JSON.stringify({ status: 'completed', output_text: 'All done.', usage: m.omitUsage ? undefined : usage }));
   }
   res.writeHead(200, { 'content-type': 'text/event-stream' });
+  if (m.streamContextError) { sse(res, { type: 'response.failed', response: { error: { code: 'context_length_exceeded', message: 'Input exceeded the model limit.' } } }); return res.end(); }
   if (m.stopText) { sse(res, { type: 'response.output_text.delta', output_index: 0, delta: 'Hello wor' }); sse(res, { type: 'response.output_text.delta', output_index: 0, delta: 'ld STOP and more' }); return sse(res, { type: 'response.completed', response: { status: 'completed', usage, output: [] } }), res.end(); }
-  sse(res, { type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning', id: 'rs_1' } });
-  sse(res, { type: 'response.reasoning_summary_part.added', output_index: 0, summary_index: 0 });
-  sse(res, { type: 'response.reasoning_summary_text.delta', output_index: 0, delta: LONG.slice(0, 200) });
-  sse(res, { type: 'response.reasoning_summary_text.delta', output_index: 0, delta: LONG.slice(200) });
-  sse(res, { type: 'response.output_item.done', output_index: 0, item: { type: 'reasoning', id: 'rs_1', summary: [{ text: LONG }], encrypted_content: b.include ? 'ENC123' : undefined } });
+  const reasoning = { type: 'reasoning', id: 'rs_1', summary: [{ text: LONG }], encrypted_content: b.include ? 'ENC123' : undefined };
+  if (m.summaryDelivery !== 'final') {
+    sse(res, { type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning', id: 'rs_1' } });
+    sse(res, { type: 'response.reasoning_summary_part.added', output_index: 0, summary_index: 0 });
+    sse(res, { type: 'response.reasoning_summary_text.delta', output_index: 0, summary_index: 0, delta: LONG.slice(0, 200) });
+    if (m.summaryDelivery === 'part') sse(res, { type: 'response.reasoning_summary_part.done', output_index: 0, summary_index: 0, part: { type: 'summary_text', text: LONG } });
+    else sse(res, { type: 'response.reasoning_summary_text.delta', output_index: 0, summary_index: 0, delta: LONG.slice(200) });
+    sse(res, { type: 'response.output_item.done', output_index: 0, item: reasoning });
+  }
   if (m.noTool) { sse(res, { type: 'response.output_text.delta', output_index: 1, delta: m.replyText ?? 'All done.' }); }
   else if (m.calls) {
     m.calls.forEach((c, i) => { const a = typeof c.args === 'string' ? c.args : JSON.stringify(c.args);
@@ -33,7 +40,7 @@ function responses(req, res, b) {
     sse(res, { type: 'response.function_call_arguments.delta', output_index: 1, delta: '{"file_path":"a.txt","limit":"5"}' });
     sse(res, { type: 'response.output_item.done', output_index: 1, item: { type: 'function_call', call_id: 'call_1', name: 'Read', arguments: '{"file_path":"a.txt","limit":"5"}' } });
   }
-  sse(res, { type: 'response.completed', response: { status: 'completed', usage, output: [] } });
+  sse(res, { type: 'response.completed', response: { status: 'completed', usage, output: [reasoning] } });
   res.end();
 }
 function chat(req, res, b) {

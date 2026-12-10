@@ -8,10 +8,12 @@
 const fs = require('fs'), path = require('path'), os = require('os'), http = require('http'), readline = require('readline');
 const cp = require('child_process');
 const { Writable } = require('stream');
-const { installDir: HOME_DIR, localAppData, configFile: CFG_FILE, configFileToRead, dataFile, logDir } = require('./proxy-paths');
+const { installDir: HOME_DIR, localAppData, configFile: CFG_FILE, configFileToRead, dataFile, logDir, contextLimits } = require('./proxy-paths');
 const PORT = parseInt(process.env.CCP_PORT || process.env.PROXY_PORT || readJson(configFileToRead()).port || '8787', 10);
 const SETTINGS = process.env.CCP_SETTINGS_PATH || path.join(os.homedir(), '.claude', 'settings.json');
 const URL_LOCAL = `http://127.0.0.1:${PORT}`;
+const COMPACT_WINDOW_ENV = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW';
+const CONTEXT_CAP_ENV = 'CLAUDE_CODE_MAX_CONTEXT_TOKENS';
 const isWin = process.platform === 'win32';
 const WINDOWS_INSTALL_DIR = path.join(localAppData, 'Programs', 'ClaudeGPTProxy');
 
@@ -86,6 +88,12 @@ async function listModels(e, useRunningProxy = true) {
 
 /* ---- Claude Code settings.json ---- */
 const stamp = () => new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '').replace('T', '-');
+function defaultContextCap(settings, file, model) {
+  if (settings.autoCompactWindow !== undefined || settings.modelSettings?.[model]?.autoCompactWindow !== undefined) return undefined;
+  if ([CONTEXT_CAP_ENV, COMPACT_WINDOW_ENV].some((name) => settings.env?.[name] !== undefined || process.env[name] !== undefined)) return undefined;
+  // Claude Code uses the hard context cap to invoke its own recovery before sending a large request.
+  return String(contextLimits(file).autoCompactWindow);
+}
 function applySettings(o) {   // o = { model, url, full, dry }
   const tmpl = readJson(path.join(HOME_DIR, 'settings.json'));
   const model = o.model || effective().model || (tmpl.model || '');
@@ -100,6 +108,9 @@ function applySettings(o) {   // o = { model, url, full, dry }
   const slots = ['ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL'];
   E.ANTHROPIC_BASE_URL = proxyUrl;
   if (!E.ANTHROPIC_AUTH_TOKEN) E.ANTHROPIC_AUTH_TOKEN = 'proxy-local';
+  const { file } = effective();
+  const cap = defaultContextCap(next, file, oldModel || model);
+  if (cap !== undefined) E[CONTEXT_CAP_ENV] = cap;
   for (const k of slots) E[k] = model;
   if (E.ANTHROPIC_SMALL_FAST_MODEL !== undefined) E.ANTHROPIC_SMALL_FAST_MODEL = model;
   next.model = model;
@@ -124,10 +135,30 @@ function applySettings(o) {   // o = { model, url, full, dry }
   say('Restart Claude Code to pick it up.');
 }
 
+function syncCompactWindow() {
+  const { file, model } = effective();
+  if (file.syncSettings === false || process.env.PROXY_SYNC_SETTINGS === '0') return;
+  const settings = readJson(SETTINGS);
+  if (settings.env?.ANTHROPIC_BASE_URL !== URL_LOCAL) return;
+  const cap = defaultContextCap(settings, file, settings.model || model);
+  if (cap === undefined) return;
+  settings.env[CONTEXT_CAP_ENV] = cap;
+  const pending = `${SETTINGS}.proxy-${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(pending, JSON.stringify(settings, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    fs.renameSync(pending, SETTINGS);
+    say(`Claude Code will use a ${cap}-token context cap for auto-compaction after it restarts.`);
+  } catch (e) {
+    if (e.code !== 'EEXIST' && fs.existsSync(pending)) fs.unlinkSync(pending);
+    say(`Could not update Claude Code's auto-compaction window (${e.code || e.name}). Run claude-proxy settings to apply it.`);
+  }
+}
+
 /* ---- proxy process ---- */
 function overrides(a) { const e = {}; if (a.url) e.CCP_BASE_URL = a.url; if (a.token) e.CCP_API_KEY = a.token; if (a.model) e.CCP_MODEL = a.model; if (a.port) e.PROXY_PORT = String(a.port); return e; }
 async function waitUp(ms) { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await running()) return true; await sleep(400); } return false; }
 async function start(a) {
+  syncCompactWindow();
   if (await running()) { say(`The proxy is already running at ${URL_LOCAL}  (dashboard: ${URL_LOCAL}/ui)`); if (a.url || a.token || a.model) say('You gave new values - run  claude-proxy restart  with them.'); return true; }
   const e = effective(); const ov = overrides(a);
   const url = ov.CCP_BASE_URL || e.url, key = ov.CCP_API_KEY || e.key, model = ov.CCP_MODEL || e.model;
@@ -137,7 +168,7 @@ async function start(a) {
   if (process.env.PROXY_CONFIG) env.PROXY_CONFIG = CFG_FILE;
   if (process.env.CCP_HOME) env.CCP_HOME = HOME_DIR;
   if (process.env.ANTHROPIC_BASE_URL && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?/i.test(process.env.ANTHROPIC_BASE_URL) && !ov.CCP_BASE_URL && !e.file.baseUrl) delete env.ANTHROPIC_BASE_URL;   // left over from Claude Code: it points at the proxy itself
-  say(`Starting the proxy:  provider ${url}   model ${model}   token ${mask(key)}`);
+  say(`Starting the proxy:  provider ${url}   model ${model}`);
   const entry = path.join(HOME_DIR, 'claude-gpt-proxy.js');
   if (!fs.existsSync(entry)) die('claude-gpt-proxy.js not found in ' + HOME_DIR);
   if (a.here || (!isWin && !a.background)) {
@@ -146,8 +177,8 @@ async function start(a) {
     process.exitCode = r.status ?? 1;
     return process.exitCode === 0;
   }
-  if (isWin && !a.background) {   // a visible window with the live log, like double-clicking start-proxy.cmd
-    cp.spawn('cmd.exe', ['/c', 'start', '"Claude Code Proxy"', '/D', `"${HOME_DIR}"`, 'cmd', '/c', 'start-proxy.cmd'], { env, detached: true, stdio: 'ignore', windowsVerbatimArguments: true, cwd: HOME_DIR }).unref();
+  if (isWin && !a.background) {   // Run Node in its own console so Ctrl+C reaches the proxy directly.
+    cp.spawn('cmd.exe', ['/d', '/c', 'start', '"Claude Code Proxy"', '/D', `"${HOME_DIR}"`, `"${process.execPath}"`, `"${entry}"`], { env, detached: true, stdio: 'ignore', windowsVerbatimArguments: true, cwd: HOME_DIR }).unref();
   } else {
     fs.mkdirSync(logDir, { recursive: true });
     const fd = fs.openSync(path.join(logDir, 'proxy-background.log'), 'a');
@@ -341,7 +372,9 @@ Order of values: command flags  >  proxy.config.json  >  environment (PowerShell
 `;
 
 async function main() {
-  const a = parse(process.argv.slice(2)), cmd = (a._.shift() || 'help').toLowerCase();
+  const argv = process.argv.slice(2);
+  const a = argv[0]?.toLowerCase() === 'claude' ? { _: argv } : parse(argv);
+  const cmd = (a._.shift() || 'help').toLowerCase();
   switch (cmd) {
     case 'help': case '-h': case '--help': return say(HELP);
     case 'start': {
@@ -353,7 +386,9 @@ async function main() {
       return;
     }
     case 'stop': if (!(await stop())) process.exitCode = 1; return;
-    case 'restart': if (!(await stop()) || !(await start(a))) process.exitCode ||= 1; return;
+    case 'restart':
+      if (!(await stop()) || !(await start(a))) process.exitCode ||= 1;
+      return;
     case 'status': {
       const h = await running(); const e = effective();
       if (!h) { say(`Proxy: NOT running (port ${PORT}).  Start it with  claude-proxy start`); say(`Will use: ${e.url || '(no url)'}  model ${e.model || '(none)'}  token ${mask(e.key)}`); return; }
@@ -399,7 +434,14 @@ async function main() {
     case 'claude': {
       if (!(await running())) { const ok = await start({ background: true }); if (!ok) die('Could not start the proxy.'); }
       const e = effective(), env = { ...process.env, ANTHROPIC_BASE_URL: URL_LOCAL, ANTHROPIC_AUTH_TOKEN: 'proxy-local' }; delete env.ANTHROPIC_API_KEY; if (e.model) env.ANTHROPIC_MODEL = e.model;
-      const r = cp.spawnSync('claude', a._, { stdio: 'inherit', env, shell: isWin }); if (r.error) die('Could not run "claude": ' + r.error.message + '. Is Claude Code installed and on PATH?'); process.exit(r.status || 0);
+      const settings = readJson(SETTINGS);
+      const cap = defaultContextCap(settings, e.file, e.model);
+      if (cap !== undefined) env[CONTEXT_CAP_ENV] = cap;
+      // Invoke the native executable directly on Windows so its arguments go through intact.
+      let r = cp.spawnSync(isWin ? 'claude.exe' : 'claude', a._, { stdio: 'inherit', env });
+      if (isWin && r.error?.code === 'ENOENT') r = cp.spawnSync('claude', a._, { stdio: 'inherit', env, shell: true });
+      if (r.error) die('Could not run "claude": ' + r.error.message + '. Is Claude Code installed and on PATH?');
+      process.exit(r.status ?? 1);
     }
     case 'logs': { const t = await admin('logs', a._[0] || '40'); return say(t || 'The proxy is not running.'); }
     case 'doctor': case 'cost': case 'refresh': case 'chats': case 'requests': case 'cache': { const t = await admin(cmd, a._.join(' ')); return say(t == null ? 'The proxy is not running.  claude-proxy start' : t); }

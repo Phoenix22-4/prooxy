@@ -47,6 +47,7 @@
   "stream": "auto",
   "reasoningEffort": "auto",
   "contextWindow": 200000,
+  "autoCompactWindow": 120000,
   "maxEffort": "high",
   "verbosity": "auto",
   "maxToolResultChars": 80000,

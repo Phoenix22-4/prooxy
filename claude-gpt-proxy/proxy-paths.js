@@ -29,4 +29,21 @@ function configFileToRead() {
   return useUserDir ? dataFile(configName) : configFile;
 }
 
-module.exports = { installDir, localAppData, configFile, configFileToRead, dataFile, logDir };
+/**
+ * Resolves the upstream context size and Claude Code's auto-compaction window in tokens.
+ * @param {object} config Proxy settings. Sizes must be positive integers. An autoCompactWindow of 0 uses the full context size.
+ * @returns {{contextWindow: number, autoCompactWindow: number}} Sizes capped by the configured upstream context.
+ */
+function contextLimits(config = {}) {
+  const positive = (value, fallback) => {
+    const n = Number(value);
+    return Number.isSafeInteger(n) && n > 0 ? n : fallback;
+  };
+  const contextWindow = positive(config.contextWindow ?? process.env.PROXY_CONTEXT_WINDOW, 200000);
+  const requested = config.autoCompactWindow ?? process.env.PROXY_AUTO_COMPACT_WINDOW;
+  const autoCompactWindow = requested === 0 || requested === '0'
+    ? contextWindow : Math.min(contextWindow, positive(requested, 120000));
+  return { contextWindow, autoCompactWindow };
+}
+
+module.exports = { installDir, localAppData, configFile, configFileToRead, dataFile, logDir, contextLimits };

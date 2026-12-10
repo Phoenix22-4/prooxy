@@ -1,5 +1,5 @@
 @echo off
-title Claude Code Proxy v5.1 (leave this window open)
+title Claude Code Proxy (Ctrl+C to stop)
 cd /d "%~dp0"
 where node >nul 2>&1
 if errorlevel 1 (
@@ -16,17 +16,5 @@ rem Optional: faster / cheaper replies and fewer rate-limit hits (low | medium |
 rem set UPSTREAM_REASONING_EFFORT=low
 rem Optional: stream mode to the provider: auto (default) | on | off   (can also be changed live: type "stream off")
 rem set UPSTREAM_STREAM=auto
-:run
 node claude-gpt-proxy.js
-set CODE=%ERRORLEVEL%
-if "%CODE%"=="0" goto :end
-if "%CODE%"=="2" goto :end
-echo.
-echo Proxy stopped unexpectedly (code %CODE%). Restarting in 3 seconds... close this window to stop.
-timeout /t 3 >nul
-goto :run
-:end
-echo.
-echo Proxy stopped.
-if defined CCP_LAUNCHED exit /b 0
-pause
+exit /b %ERRORLEVEL%
