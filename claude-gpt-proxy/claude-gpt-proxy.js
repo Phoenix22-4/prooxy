@@ -415,6 +415,10 @@ const THINK_SIG = Buffer.from('gpt-proxy').toString('base64');
    (Responses API: the encrypted reasoning item; Chat Completions: the raw reasoning_content). Claude Code sends it back by itself with the next request. ---- */
 const SIG_PREFIX = 'gpx1.', MAX_SIG = 150000;
 const OPENAI_NAME = /^(gpt|chatgpt|codex|o\d|openai[\/.])/i;
+const PROGRESS_ARG = '__claude_proxy_progress';
+const PROGRESS_INSTRUCTION = 'In every reply that uses tools, include a brief public progress update in the ' + PROGRESS_ARG
+  + ' field of the first tool call that supports it. In one sentence, say what you learned or are checking and why the next step matters. Use this field for the pre-tool update so Claude Code can keep it collapsed. Leave out commands and private reasoning.';
+const progressText = (note) => 'Progress note\n\n' + note;
 const CLAUDE_NAME = /^(claude|anthropic[.\/]|opus|sonnet|haiku|fable|mythos|default|best|opusplan)/i;
 const isDirectName = (n) => !!n && (/^(gpt|chatgpt|codex|o\d)/i.test(n) || cfg.models.includes(n) || (cfg.passthrough && !CLAUDE_NAME.test(n)));
 function encodeSig(o) { try { const x = SIG_PREFIX + Buffer.from(JSON.stringify(o)).toString('base64url'); return x.length <= MAX_SIG ? x : THINK_SIG; } catch (_) { return THINK_SIG; } }
@@ -531,13 +535,19 @@ function resolveToolName(raw, rev) {   // GPT sometimes writes functions.Read, r
   for (const orig of rev.values()) if (typeof orig === 'string' && normKey(orig) === n) return orig;
   return raw;
 }
-function finalizeCall(rawName, rawArgs, rev, truncated, isObj) {   // -> { name, input } with the arguments repaired for that tool's schema
+function finalizeCall(rawName, rawArgs, rev, truncated, isObj) {   // repair arguments for the original tool schema
   const name = resolveToolName(rawName, rev);
   let input = isObj ? rawArgs : parseArgs(rawArgs, !truncated);
+  let progress = '';
+  if (input && rev.progressTools.has(name) && Object.prototype.hasOwnProperty.call(input, PROGRESS_ARG)) {
+    const { [PROGRESS_ARG]: note, ...args } = input;
+    input = args;
+    if (typeof note === 'string') progress = note.trim().slice(0, 480);
+  }
   CTX.cwd = rev.cwd || '';
   if (input) input = coerceArgs(input, rev.schemas && rev.schemas.get(name));
   if (input === null) { warn(`broken tool arguments for ${rawName}${truncated ? ' (output hit the token limit)' : ''}`); input = {}; }
-  return { name, input };
+  return { name, input, progress };
 }
 function cwdOf(body) {
   const txt = systemText(body) + '\n' + (Array.isArray(body.messages) && body.messages[0] ? (typeof body.messages[0].content === 'string' ? body.messages[0].content : textOf(body.messages[0].content)) : '');
@@ -735,10 +745,25 @@ function buildRequest(body, sess, counting = false) {
   rev.echoChat = echoChatFor(model); rev.inlineThink = cfg.inlineThink && !OPENAI_NAME.test(model);
   rev.showThinking = !compact && (cfg.thinking === 'on' || (cfg.thinking === 'auto' && body.thinking?.type !== 'disabled'));
   rev.compact = compact;
+  rev.progressTools = new Set();
+  const fmt = body.output_format || (body.output_config && body.output_config.format);
+  const allowProgress = OPENAI_NAME.test(model) && rev.showThinking && fmt?.type !== 'json_schema'
+    && (!body.tool_choice || body.tool_choice.type === 'auto');
   const chat = buildChat(body, model, rev.echoChat), resp = buildResponses(body, model, cfg.echoReasoning !== 'off');
   if (tools.length) {
-    chat.tools = tools.map((t) => ({ type: 'function', function: { name: toSafeName(t.name), description: t.description || '', parameters: toolParams(t.input_schema) } }));
-    resp.tools = tools.map((t) => ({ type: 'function', name: toSafeName(t.name), description: t.description || '', parameters: toolParams(t.input_schema) }));
+    const declarations = tools.map((t) => {
+      const parameters = toolParams(t.input_schema);
+      if (allowProgress && parameters.type === 'object' && parameters.properties
+        && typeof parameters.properties === 'object' && !Array.isArray(parameters.properties)
+        && !Object.prototype.hasOwnProperty.call(parameters.properties, PROGRESS_ARG)
+        && !(Array.isArray(parameters.required) && parameters.required.includes(PROGRESS_ARG))) {
+        parameters.properties[PROGRESS_ARG] = { type: 'string' };
+        rev.progressTools.add(t.name);
+      }
+      return { name: toSafeName(t.name), description: t.description || '', parameters };
+    });
+    chat.tools = declarations.map((fn) => ({ type: 'function', function: fn }));
+    resp.tools = declarations.map((fn) => ({ type: 'function', ...fn }));
     const c1 = toolChoice(body.tool_choice, false), c2 = toolChoice(body.tool_choice, true);
     if (c1) chat.tool_choice = c1;
     if (c2) resp.tool_choice = c2;
@@ -746,13 +771,13 @@ function buildRequest(body, sess, counting = false) {
     if (compact) chat.tool_choice = resp.tool_choice = 'none';   // Claude Code's summarizer asks for a text reply.
   }
   if (Array.isArray(body.stop_sequences) && body.stop_sequences.length) chat.stop = body.stop_sequences.slice(0, 4);
-  const fmt = body.output_format || (body.output_config && body.output_config.format);
   if (fmt && fmt.type === 'json_schema' && fmt.schema) {   // structured answers (classifiers, auto mode helpers)
     resp.text = { format: { type: 'json_schema', name: 'result', schema: cleanSchema(fmt.schema), strict: false } };
     chat.response_format = { type: 'json_schema', json_schema: { name: 'result', schema: cleanSchema(fmt.schema), strict: false } };
   }
   const bh0 = tools.length && !light ? behaviorText() : '';   // instruction layer only for real agent work, tagged with the active tier
-  const bh = bh0 ? bh0 + '\n<active_profile>' + tier + '</active_profile>' : '';
+  const bh = [bh0 ? bh0 + '\n<active_profile>' + tier + '</active_profile>' : '',
+    rev.progressTools.size ? PROGRESS_INSTRUCTION : ''].filter(Boolean).join('\n\n');
   if (bh) {
     resp.instructions = (resp.instructions ? resp.instructions + '\n\n' : '') + bh;
     if (chat.messages[0] && chat.messages[0].role === 'system') chat.messages[0].content += '\n\n' + bh; else chat.messages.unshift({ role: 'system', content: bh });
@@ -1152,8 +1177,9 @@ function emitter(res, model, rev, up) {
     idx++; thinkOpen = true; res.__emitted = true; res.__content = true;
     T('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'thinking', thinking: '', signature: '' } });
   };
-  const writeThought = (t) => {
-    res.__thinkingChars = (res.__thinkingChars || 0) + t.length;
+  const writeThought = (t, isProgress = false) => {
+    const counter = isProgress ? '__progressChars' : '__thinkingChars';
+    res[counter] = (res[counter] || 0) + t.length;
     T('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'thinking_delta', thinking: t } });
   };
   const thinkDelta = (t) => {
@@ -1172,13 +1198,14 @@ function emitter(res, model, rev, up) {
     if (!thinkOpen && think.length >= cfg.thinkLiveMin) { openThink(); thinkDelta(think); return; }
     if (thinkOpen) thinkDelta(t);
   };
-  const closeThink = () => {
-    if (!think && !rawThink && !rItems.length) return;
+  const closeThink = (note = '') => {
+    const isProgress = Boolean(note && !res.__thinkingChars && !think.trim());
+    if (!think && !rawThink && !rItems.length && !isProgress) return;
     const sig = mkSig();
-    const shown = thinkOpen ? '' : shapeThinking(think, rev.thinkChars, rev.thinkStyle);
+    const shown = thinkOpen ? '' : isProgress ? progressText(note) : shapeThinking(think, rev.thinkChars, rev.thinkStyle);
     if (shown) {
       openThink();
-      writeThought(shown);
+      writeThought(shown, isProgress);
     }
     if (thinkOpen) {
       T('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'signature_delta', signature: sig } });
@@ -1248,17 +1275,22 @@ function emitter(res, model, rev, up) {
       res.__startUsage = usage;
       if (itBuf) { const r = itBuf; itBuf = ''; if (itState === 'in') addThink(r); else textOut(r); }
       if (stops.length && hold && !stopHit) { const r = hold; hold = ''; send(r); }
-      closeThink();
-      closeText();
-      let sawTool = false; const seenCalls = new Set();
+      // Finish parsing the whole batch before dispatch so the note can precede every tool.
+      const finishedCalls = [], seenCalls = new Set();
       if (!stopHit && !rev.compact) for (const key of [...calls.keys()].sort((a, b) => a - b)) {
         const c = calls.get(key);
         if (!c.name) continue;
-        sawTool = true; anyVisible = true; idx++;
         const fc = finalizeCall(c.name, c.args, rev, truncated, false), dupKey = fc.name + '\u0000' + JSON.stringify(fc.input);
-        if (seenCalls.has(dupKey)) { idx--; continue; }   // the model wrote the very same call twice in one turn
+        if (seenCalls.has(dupKey)) continue;   // the model wrote the very same call twice in one turn
         seenCalls.add(dupKey);
-        T('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'tool_use', id: c.id || genId('toolu_'), name: fc.name, input: {} } });
+        finishedCalls.push({ ...fc, id: c.id || genId('toolu_') });
+      }
+      const sawTool = finishedCalls.length > 0;
+      closeThink(finishedCalls.find((c) => c.progress)?.progress);
+      closeText();
+      for (const fc of finishedCalls) {
+        anyVisible = true; idx++;
+        T('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'tool_use', id: fc.id, name: fc.name, input: {} } });
         T('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'input_json_delta', partial_json: JSON.stringify(fc.input) } });
         T('content_block_stop', { type: 'content_block_stop', index: idx });
       }
@@ -1382,28 +1414,49 @@ async function streamResponses(up, res, model, rev) {
   return em.finish(refusal ? 'refusal' : status === 'incomplete' ? 'max_tokens' : 'end_turn', usage, status === 'incomplete' && !refusal);
 }
 
-const withUsage = (msg, u) => { Object.defineProperty(msg, '__usage', { value: u, enumerable: false }); return msg; };   // raw numbers for cost tracking, never sent to Claude Code
+function withUsage(msg, usage, note) {
+  let progressChars = 0;
+  if (note && !msg.content.some((b) => b.type === 'thinking')) {
+    const thinking = progressText(note);
+    const firstTool = msg.content.findIndex((b) => b.type === 'tool_use');
+    msg.content.splice(firstTool, 0, { type: 'thinking', thinking, signature: THINK_SIG });
+    progressChars = thinking.length;
+  }
+  // Keep local accounting out of the Anthropic response body.
+  Object.defineProperties(msg, { __usage: { value: usage }, __progressChars: { value: progressChars } });
+  return msg;
+}
 function fromChat(j, model, rev) {
   const ch = (j.choices && j.choices[0]) || {}, m = ch.message || {}, content = [];
+  let progress = '';
   { const rc = m.reasoning_content || m.reasoning; if (typeof rc === 'string' && rc.trim()) content.push(...thinkBlocks(rc, rev.echoChat ? { m: model, c: rc } : null, rev)); }
   if (typeof m.content === 'string' && m.content) content.push({ type: 'text', text: m.content });
-  if (!rev.compact) for (const tc of m.tool_calls || []) { const fn = tc.function || {}, fc = finalizeCall(fn.name, fn.arguments, rev, false, false); content.push({ type: 'tool_use', id: tc.id || genId('toolu_'), name: fc.name, input: fc.input }); }
+  if (!rev.compact) for (const tc of m.tool_calls || []) {
+    const fn = tc.function || {}, fc = finalizeCall(fn.name, fn.arguments, rev, false, false);
+    progress ||= fc.progress;
+    content.push({ type: 'tool_use', id: tc.id || genId('toolu_'), name: fc.name, input: fc.input });
+  }
   if (!content.some((c) => c.type === 'text' || c.type === 'tool_use')) content.push({ type: 'text', text: '' });
   const usage = providerUsage(j.usage, 'chat');
-  return withUsage({ id: genId('msg_'), type: 'message', role: 'assistant', model, content, stop_reason: content.some((c) => c.type === 'tool_use') ? 'tool_use' : CHAT_STOP[ch.finish_reason] || 'end_turn', stop_sequence: null, usage: anthropicUsage(usage) }, usage);
+  return withUsage({ id: genId('msg_'), type: 'message', role: 'assistant', model, content, stop_reason: content.some((c) => c.type === 'tool_use') ? 'tool_use' : CHAT_STOP[ch.finish_reason] || 'end_turn', stop_sequence: null, usage: anthropicUsage(usage) }, usage, progress);
 }
 function fromResponses(j, model, rev) {
   const content = [];
+  let progress = '';
   for (const it of j.output || []) {
     if (it.type === 'reasoning') { const t = (it.summary || []).map((x) => (x && x.text) || '').filter(Boolean).join('\n\n'); content.push(...thinkBlocks(t, it.encrypted_content && canEchoR(model) ? { m: model, r: [{ id: it.id, encrypted_content: it.encrypted_content }] } : null, rev)); }
     else if (it.type === 'message') { const t = (it.content || []).filter((c) => c.type === 'output_text' || c.type === 'text').map((c) => c.text || '').join(''); if (t) content.push({ type: 'text', text: t }); }
-    else if (it.type === 'function_call' && !rev.compact) { const fc = finalizeCall(it.name, it.arguments, rev, false, false); content.push({ type: 'tool_use', id: it.call_id || it.id || genId('toolu_'), name: fc.name, input: fc.input }); }
+    else if (it.type === 'function_call' && !rev.compact) {
+      const fc = finalizeCall(it.name, it.arguments, rev, false, false);
+      progress ||= fc.progress;
+      content.push({ type: 'tool_use', id: it.call_id || it.id || genId('toolu_'), name: fc.name, input: fc.input });
+    }
   }
   if (!content.some((c) => c.type === 'text') && typeof j.output_text === 'string' && j.output_text) content.push({ type: 'text', text: j.output_text });
   if (!content.some((c) => c.type === 'text' || c.type === 'tool_use')) content.push({ type: 'text', text: '' });
   const usage = providerUsage(j.usage, 'responses');
   const refusal = j.status === 'incomplete' && j.incomplete_details?.reason === 'content_filter';
-  return withUsage({ id: genId('msg_'), type: 'message', role: 'assistant', model, content, stop_reason: content.some((c) => c.type === 'tool_use') ? 'tool_use' : refusal ? 'refusal' : j.status === 'incomplete' ? 'max_tokens' : 'end_turn', stop_sequence: null, usage: anthropicUsage(usage) }, usage);
+  return withUsage({ id: genId('msg_'), type: 'message', role: 'assistant', model, content, stop_reason: content.some((c) => c.type === 'tool_use') ? 'tool_use' : refusal ? 'refusal' : j.status === 'incomplete' ? 'max_tokens' : 'end_turn', stop_sequence: null, usage: anthropicUsage(usage) }, usage, progress);
 }
 
 function emitMessage(res, msg) {   // complete message -> SSE (provider answered without streaming)
@@ -1541,13 +1594,14 @@ async function handleMessages(req, res) {
         r.res.onText = (n) => { st.chars += n; };
         r.res.onEvent = () => { st.lastEvent = Date.now(); if (st.phase === 'waiting') setPhase('receiving'); };
         const ctype = r.res.headers.get('content-type') || '';
-        let used, stopReason, thinkingChars;
+        let used, stopReason, thinkingChars, progressChars;
         if (/text\/event-stream/i.test(ctype)) {
           const target = wantsStream ? res : makeSink();
           target.__estimate = st.est;
           stopReason = await (r.mode === 'responses' ? streamResponses : streamChat)(r.res, target, r.model, built.rev);
           used = target.__usage || null;
           thinkingChars = target.__thinkingChars || 0;
+          progressChars = target.__progressChars || 0;
           if (!wantsStream) sendJson(res, 200, target.message());
         } else {
           const t = await r.res.text();
@@ -1558,7 +1612,8 @@ async function handleMessages(req, res) {
           msg.usage = anthropicUsage(used, st.est);
           stopReason = msg.stop_reason;
           st.chars = msg.content.reduce((total, b) => total + (b.type === 'text' ? b.text.length : 0), 0);
-          thinkingChars = msg.content.reduce((total, b) => total + (b.type === 'thinking' ? b.thinking.length : 0), 0);
+          progressChars = msg.__progressChars;
+          thinkingChars = msg.content.reduce((total, b) => total + (b.type === 'thinking' ? b.thinking.length : 0), 0) - progressChars;
           if (r.mode === 'responses' && stopReason === 'max_tokens' && !st.chars && !thinkingChars) throw reasoningExhausted();
           if (wantsStream) emitMessage(res, msg); else sendJson(res, 200, msg);
         }
@@ -1571,7 +1626,7 @@ async function handleMessages(req, res) {
           if (st.summaryReady) S.compaction.completed++;
         } else if (!built.light && id >= (sess.context?.request || 0)) {
           sess.context = { input: used?.in ?? st.est, reported: used?.in != null, request: id };
-          const reasoning = { model: r.model, api: r.mode, effort: st.effort, requested: st.summary, chars: thinkingChars, tokens: used?.reasoning ?? null };
+          const reasoning = { model: r.model, api: r.mode, effort: st.effort, requested: st.summary, chars: thinkingChars, progressChars, tokens: used?.reasoning ?? null };
           if (id >= (S.lastReasoning?.request || 0)) S.lastReasoning = { ...reasoning, request: id };
         }
         return;

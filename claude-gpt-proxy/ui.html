@@ -315,7 +315,7 @@ button.danger { color: var(--danger); }
         <article class="panel">
           <div class="panel-top"><h3>Reasoning delivery</h3><span class="badge" id="reasoning-badge">Waiting for a reply</span></div>
           <dl class="facts" id="reasoning-facts"></dl>
-          <p class="note">Toggle the verbose transcript in Claude Code with <kbd>Ctrl+O</kbd> to reveal provider-supplied thinking summaries.</p>
+          <p class="note">Press <kbd>Ctrl+O</kbd> in Claude Code to reveal thinking summaries and progress notes in the verbose transcript.</p>
         </article>
       </div>
     </section>
@@ -566,13 +566,15 @@ function renderConversation(state) {
     facts('reasoning-facts', []);
     return;
   }
-  setBadge('reasoning-badge', reason.chars ? 'Summary delivered' : 'No summary received', reason.chars ? 'good' : 'warn');
+  const delivery = reason.chars ? 'Summary delivered' : reason.progressChars ? 'Progress note delivered' : 'No summary or note received';
+  setBadge('reasoning-badge', delivery, reason.chars || reason.progressChars ? 'good' : 'warn');
   facts('reasoning-facts', [
     ['Latest request', '#' + reason.request + ' · ' + reason.model],
     ['Effort sent', reason.effort || 'Provider default'],
     ['Summary requested', reason.api === 'responses' ? reason.requested || 'None' : 'Provider-specific'],
     ['Reasoning tokens', reason.tokens == null ? 'Unreported' : count.format(reason.tokens)],
-    ['Thinking text sent', reason.chars ? count.format(reason.chars) + ' characters' : 'None'],
+    ['Summary text sent', reason.chars ? count.format(reason.chars) + ' characters' : 'None'],
+    ['Progress note sent', reason.progressChars ? count.format(reason.progressChars) + ' characters' : 'None'],
   ]);
 }
 

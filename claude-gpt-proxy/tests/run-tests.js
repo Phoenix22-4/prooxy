@@ -89,6 +89,44 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     if (summaryDelivery === 'final') ok(!!state.last.body.reasoning?.summary && !state.last.body.reasoning?.effort,
       'retry after rejected effort preserves the visible summary request');
   }
+  const progressArg = '__claude_proxy_progress';
+  const progress = 'I will check the file before deciding whether it needs an edit.';
+  const noteText = 'Progress note\n\n' + progress;
+  state.mode = { noSummary: true, progress };
+  r = await post(base, '/v1/messages', msg());
+  ev = events(r.text);
+  const withNote = ev.filter((e) => e.type === 'content_block_start').map((e) => e.content_block.type);
+  const note = ev.find((e) => e.delta?.type === 'thinking_delta')?.delta.thinking;
+  const argsFromEvents = () => JSON.parse(ev.find((e) => e.delta?.type === 'input_json_delta').delta.partial_json);
+  const recorded = JSON.parse((await get(base, '/api/state')).text).lastReasoning;
+  ok(state.last.body.tools[0].parameters.properties[progressArg].type === 'string'
+    && state.last.body.instructions.includes(progressArg), 'GPT tool schema asks for a public progress note');
+  ok(r.status === 200 && withNote.join(',') === 'thinking,tool_use' && note === noteText
+    && !(progressArg in argsFromEvents()) && argsFromEvents().limit === 5
+    && recorded.chars === 0 && recorded.progressChars === noteText.length && recorded.tokens === 0,
+    'with no provider summary, a labeled note appears before tools and stays out of executable arguments and reasoning usage');
+  state.mode = { ...state.mode, singleReply: true };
+  const noteReply = JSON.parse((await post(base, '/v1/messages', msg({ stream: false }))).text);
+  ok(noteReply.content[0].type === 'thinking' && noteReply.content[0].thinking === noteText
+    && noteReply.content[1].type === 'tool_use' && !(progressArg in noteReply.content[1].input),
+    'complete provider replies produce the same progress and tool blocks');
+  state.mode = { progress };
+  r = await post(base, '/v1/messages', msg());
+  ev = events(r.text);
+  ok(ev.filter((e) => e.delta?.type === 'thinking_delta').map((e) => e.delta.thinking).join('') === LONG
+    && !(progressArg in argsFromEvents()), 'provider summaries take precedence and tool arguments stay clean');
+  state.mode = { noSummary: true, progress };
+  r = await post(base, '/v1/messages', msg({ thinking: { type: 'disabled' } }));
+  ev = events(r.text);
+  ok(!state.last.body.tools[0].parameters.properties[progressArg] && !ev.some((e) => e.delta?.type === 'thinking_delta'),
+    'disabling thinking skips the progress extension');
+  const reservedTool = { ...READ, input_schema: { ...READ.input_schema, properties: {
+    ...READ.input_schema.properties, [progressArg]: { type: 'string' },
+  } } };
+  r = await post(base, '/v1/messages', msg({ tools: [reservedTool] }));
+  ev = events(r.text);
+  ok(argsFromEvents()[progressArg] === progress && !state.last.body.instructions.includes(progressArg),
+    'a tool can use an argument with the same name without the proxy intercepting it');
   state.mode = {};
   await post(base, '/v1/messages', msg({ messages: [{ role: 'user', content: [{ type: 'document', title: 'spec', source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0x' } }, { type: 'text', text: 'summarise' }] }] }));
   const part = state.last.body.input[0].content[0];

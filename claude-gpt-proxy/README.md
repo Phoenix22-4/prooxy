@@ -28,7 +28,9 @@ If model discovery returns HTTP 401, the provider rejected the credential for it
 
 ## View reasoning in Claude Code
 
-Press **Ctrl+O** in Claude Code to toggle the verbose transcript and reveal thinking summaries while keeping the normal view compact. The proxy streams summaries as they arrive and also accepts summaries sent at the end. The dashboard shows whether the latest request delivered a summary and how many reasoning tokens the provider reported.
+Press **Ctrl+O** in Claude Code to reveal thinking summaries and progress notes in the verbose transcript. When a provider supplies a reasoning summary, the proxy streams it or forwards the completed summary. On GPT tool turns, the model can also provide a short public note explaining what it learned and why it chose the next step. The proxy shows this note before the tools if the provider sent no summary. Private chain-of-thought stays with the provider.
+
+The dashboard reports whether the latest request delivered a summary or a progress note and how many reasoning tokens the provider reported. The **Thinking text** control applies to both kinds of text. Keep Claude Code's verbose view off to collapse the details.
 
 If you use an older config with custom thinking options, set `thinkLive` to `true`, `thinkLiveMinChars` to `0`, and your tier's `thinkStyle` and `thinkChars` to `"full"` and `0` for live display without shortening.
 

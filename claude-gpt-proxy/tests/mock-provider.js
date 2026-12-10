@@ -11,16 +11,21 @@ function responses(req, res, b) {
   if (m.rejectEffort && b.reasoning?.effort) { res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: "Unsupported parameter: 'reasoning.effort'" } })); }
   if (m.contextError) { res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { code: 'context_length_exceeded', message: 'Input exceeded the model limit.' } })); }
   const usage = { input_tokens: 120, output_tokens: 40,
-    input_tokens_details: m.omitCacheUsage ? undefined : { cached_tokens: 100 }, output_tokens_details: { reasoning_tokens: 28 } };
+    input_tokens_details: m.omitCacheUsage ? undefined : { cached_tokens: 100 }, output_tokens_details: { reasoning_tokens: m.noSummary ? 0 : 28 } };
+  const progressArg = '__claude_proxy_progress';
+  const args = { file_path: 'a.txt', limit: '5' };
+  if (b.tools?.[0]?.parameters?.properties?.[progressArg]) args[progressArg] = m.progress;
+  const call = { type: 'function_call', call_id: 'call_1', name: 'Read', arguments: JSON.stringify(args) };
   if (m.singleReply) {
     res.writeHead(200, { 'content-type': 'application/json' });
-    return res.end(JSON.stringify({ status: 'completed', output_text: 'All done.', usage: m.omitUsage ? undefined : usage }));
+    return res.end(JSON.stringify({ status: 'completed', output_text: m.noTool || !m.progress ? 'All done.' : undefined,
+      output: m.progress && !m.noTool ? [call] : undefined, usage: m.omitUsage ? undefined : usage }));
   }
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   if (m.streamContextError) { sse(res, { type: 'response.failed', response: { error: { code: 'context_length_exceeded', message: 'Input exceeded the model limit.' } } }); return res.end(); }
   if (m.stopText) { sse(res, { type: 'response.output_text.delta', output_index: 0, delta: 'Hello wor' }); sse(res, { type: 'response.output_text.delta', output_index: 0, delta: 'ld STOP and more' }); return sse(res, { type: 'response.completed', response: { status: 'completed', usage, output: [] } }), res.end(); }
-  const reasoning = { type: 'reasoning', id: 'rs_1', summary: [{ text: LONG }], encrypted_content: b.include ? 'ENC123' : undefined };
-  if (m.summaryDelivery !== 'final') {
+  const reasoning = { type: 'reasoning', id: 'rs_1', summary: m.noSummary ? [] : [{ text: LONG }], encrypted_content: b.include ? 'ENC123' : undefined };
+  if (!m.noSummary && m.summaryDelivery !== 'final') {
     sse(res, { type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning', id: 'rs_1' } });
     sse(res, { type: 'response.reasoning_summary_part.added', output_index: 0, summary_index: 0 });
     sse(res, { type: 'response.reasoning_summary_text.delta', output_index: 0, summary_index: 0, delta: LONG.slice(0, 200) });
@@ -36,9 +41,9 @@ function responses(req, res, b) {
       sse(res, { type: 'response.output_item.done', output_index: i + 1, item: { type: 'function_call', call_id: 'call_c' + i, name: c.name, arguments: a } }); });
   }
   else {
-    sse(res, { type: 'response.output_item.added', output_index: 1, item: { type: 'function_call', call_id: 'call_1', name: 'Read', arguments: '' } });
-    sse(res, { type: 'response.function_call_arguments.delta', output_index: 1, delta: '{"file_path":"a.txt","limit":"5"}' });
-    sse(res, { type: 'response.output_item.done', output_index: 1, item: { type: 'function_call', call_id: 'call_1', name: 'Read', arguments: '{"file_path":"a.txt","limit":"5"}' } });
+    sse(res, { type: 'response.output_item.added', output_index: 1, item: { ...call, arguments: '' } });
+    sse(res, { type: 'response.function_call_arguments.delta', output_index: 1, delta: call.arguments });
+    sse(res, { type: 'response.output_item.done', output_index: 1, item: call });
   }
   sse(res, { type: 'response.completed', response: { status: 'completed', usage, output: [reasoning] } });
   res.end();
