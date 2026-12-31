@@ -328,7 +328,7 @@ What keeps memory bounded: request bodies over `maxBodyMb` (64) are refused with
 
 ## Dashboard
 
-`http://127.0.0.1:8787/ui` (opens at start; `"openUi": false` stops that). It shows requests, tokens, cache share, spend, a providers table (click one to see its details and run commands on it), savings, running and recent requests, chats, the live log, controls and a copy-ready settings snippet. Only this computer can open it; tokens are never shown; its buttons only work from the page itself.
+`http://127.0.0.1:8787/ui` (opens at start; `"openUi": false` stops that). It shows requests, tokens, cache share, spend, a providers table (click one to see its details and run commands on it), savings, running and recent requests, chats, the live log, controls and a copy-ready settings snippet. Recent requests show provider-reported input/output beside local estimates; estimates are approximate (about 4 UTF-8 bytes per token), and output estimates cannot include hidden reasoning. Provider billing records remain authoritative. Only this computer can open the dashboard; tokens are never shown; its buttons only work from the page itself.
 
 ## Commands
 

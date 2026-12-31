@@ -45,8 +45,8 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const tu = ev.find((e) => e.content_block && e.content_block.type === 'tool_use'), tj = ev.filter((e) => e.delta && e.delta.type === 'input_json_delta').map((e) => e.delta.partial_json).join('');
   ok(tu && JSON.parse(tj).limit === 5, 'tool argument "5" repaired to number 5', tj);
   const usageLog = await get(base, '/admin/logs?arg=1');
-  ok(usageLog.text.includes('input=120 tok output=40 tok') && usageLog.text.includes('est. $0.00046'),
-    'completed request log uses inclusive provider input, output and the cache-discounted estimate', usageLog.text);
+  ok(/input=120 tok \(~est \d+\) output=40 tok \(~est \d+\)/.test(usageLog.text) && usageLog.text.includes('est. $0.00046'),
+    'completed request log shows provider counts beside local input/output estimates', usageLog.text);
   const measured = JSON.parse((await get(base, '/api/state')).text).cost.find((row) => row.model === 'gpt-test');
   ok(measured?.in === 120 && measured.cached === 100 && measured.out === 40 && measured.priced
     && measured.pricedReqs === 1 && measured.reasoning === 28
@@ -146,13 +146,16 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   state.mode = { singleReply: true, omitUsage: true };
   r = await post(base, '/v1/messages', msg({ stream: false }));
   const estimated = await get(base, '/admin/logs?arg=1');
-  ok(r.status === 200 && /input=~\d+/.test(estimated.text) && !estimated.text.includes('est. $'),
-    'missing provider usage leaves a labeled input estimate and no price', estimated.text);
+  const missingUsageState = JSON.parse((await get(base, '/api/state')).text);
+  ok(r.status === 200 && /input=~\d+ tok/.test(estimated.text) && /output=~\d+ tok/.test(estimated.text)
+    && !estimated.text.includes('est. $') && missingUsageState.recent[0].in === null && missingUsageState.recent[0].out === null
+    && missingUsageState.recent[0].estimatedIn > 0 && missingUsageState.recent[0].estimatedOut > 0,
+    'missing provider usage shows input and output estimates in logs and recent activity, without estimating cost', estimated.text);
   state.mode = { singleReply: true, omitCacheUsage: true };
   r = await post(base, '/v1/messages', msg({ stream: false }));
   const unknownCache = await get(base, '/admin/logs?arg=1');
   ok(r.status === 200 && JSON.parse(r.text).usage.input_tokens === 120
-    && unknownCache.text.includes('input=120 tok output=40 tok') && unknownCache.text.includes('est. partial $0.0004 (cache usage unreported)'),
+    && /input=120 tok \(~est \d+\) output=40 tok \(~est \d+\)/.test(unknownCache.text) && unknownCache.text.includes('est. partial $0.0004 (cache usage unreported)'),
     'JSON replies keep provider counts and price output when the cache breakdown is absent', unknownCache.text);
   state.mode = { singleReply: true };
   r = await post(base, '/v1/messages', msg({ stream: false, model: 'gpt-test-full-rate' }));

@@ -805,9 +805,28 @@ function spendText(usd, knownUsd, note) {
   return 'est. ' + amount + ' (' + note + ')';
 }
 
+function estimatedOutputTokens(bytes) { return Math.ceil(Math.max(0, bytes || 0) / 4); }
+function outputBytesFromContent(content) {
+  return (content || []).reduce((sum, block) => {
+    if (block.type === 'text') return sum + Buffer.byteLength(block.text || '');
+    if (block.type === 'thinking') return sum + Buffer.byteLength(block.thinking || '');
+    if (block.type === 'tool_use') return sum + Buffer.byteLength(block.name || '') + Buffer.byteLength(JSON.stringify(block.input || {}));
+    return sum;
+  }, 0);
+}
+
 function account(st, built, sess, u, mode) {   // called after the reply was delivered; must never throw into the request
   try {
-    if (u?.in == null || u?.out == null) { S.usageUnreported++; st.cacheTxt = 'est. unavailable (usage unreported)'; return; }
+    const estimatedIn = st.estimate?.tokens ?? st.est;
+    const outputBytes = st.outputBytes ?? st.outputTarget?.__outputBytes ?? st.res?.__outputBytes ?? 0;
+    const estimatedOut = estimatedOutputTokens(outputBytes);
+    if (u?.in == null || u?.out == null) {
+      S.usageUnreported++;
+      st.cacheTxt = 'provider usage incomplete; local token estimates shown';
+      RECENT.push({ t: stamp(), request: st.id, chat: sess.n, model: st.model, in: u?.in ?? null, cached: u?.cached ?? null, out: u?.out ?? null, estimatedIn, estimatedOut, usd: null, knownUsd: null, pricingNote: 'provider usage incomplete', miss: false });
+      if (RECENT.length > 40) RECENT.shift();
+      return;
+    }
     const model = st.model, cached = u.cached ?? 0, out = u.out, pr = cfg.prices[model], now = Date.now();
     const { usd, knownUsd, note: pricingNote } = priceRequest(u, pr);
     const nocache = pr ? (u.in * pr.in + out * pr.out) / 1e6 : null;
@@ -848,7 +867,7 @@ function account(st, built, sess, u, mode) {   // called after the reply was del
     sess.usd = (sess.usd || 0) + (usd || 0);
     st.cacheTxt = cacheText + '  ' + spendText(usd, knownUsd, pricingNote);
     if (verdict && /^(CACHE MISS|CACHE RESET)/.test(verdict)) warn(`#${st.id} chat ${sess.n} ${model}: ${verdict}`);
-    RECENT.push({ t: stamp(), request: st.id, chat: sess.n, model, in: u.in, cached: u.cached, out, reasoning: u.reasoning, usd, knownUsd, pricingNote, miss }); if (RECENT.length > 40) RECENT.shift();
+    RECENT.push({ t: stamp(), request: st.id, chat: sess.n, model, in: u.in, cached: u.cached, out, estimatedIn, estimatedOut, reasoning: u.reasoning, usd, knownUsd, pricingNote, miss }); if (RECENT.length > 40) RECENT.shift();
     const csv = path.join(LOGDIR, 'usage.csv');
     try { if (!fs.existsSync(csv)) fileAppend('usage.csv', 'time,request,chat,model,prompt_tokens,cached_tokens,output_tokens,est_usd,note'); } catch (_) { /* ignore */ }
     fileAppend('usage.csv', [new Date().toISOString(), '#' + st.id, sess.n, model, u.in, u.cached ?? '', out, usd == null ? '' : usd.toFixed(6), '"' + (verdict || pricingNote).replace(/"/g, "'").slice(0, 90) + '"'].join(','));
@@ -859,7 +878,11 @@ function costText(reset) {
   if (!COST.size) return `No finished requests with provider-reported input and output. Usage missing on ${S.usageUnreported} requests.`;
   const rows = [...COST.entries()].map(([m, c]) => `${m.padEnd(15)} ${String(c.reqs).padStart(5)}  ${String(c.in).padStart(7)}  ${(c.in && !c.cacheUnreported ? Math.round(c.cached * 100 / c.in) + '%' : '-').padStart(6)}  ${(c.knownReqs ? money(c.knownUsd) : '-').padStart(8)}  ${c.pricedReqs}/${c.reqs} fully priced${c.pricingNote ? ' (' + c.pricingNote + ')' : ''}`);
   const chats = [...SESS.values()].filter((x) => x.usd).sort((a, b) => a.n - b.n).map((x) => `  chat #${x.n} ${(x.model || '-').padEnd(14)} ${money(x.usd).padStart(8)}${x.cwd ? '  ' + x.cwd : ''}${x.cacheNote ? '  | ' + x.cacheNote.slice(0, 80) : ''}`);
-  const rec = RECENT.slice(-8).map((r) => `  ${r.t} chat ${r.chat} ${r.model.padEnd(14)} input ${r.in}  cached ${r.cached ?? 'unreported'}`.padEnd(66) + ` out ${String(r.out).padStart(5)}  ${spendText(r.usd, r.knownUsd, r.pricingNote)}${r.miss ? '  <- MISS' : ''}`);
+  const rec = RECENT.slice(-8).map((r) => {
+    const input = r.in == null ? `~${r.estimatedIn}` : r.in;
+    const output = r.out == null ? `~${r.estimatedOut}` : r.out;
+    return `  ${r.t} chat ${r.chat} ${r.model.padEnd(14)} input ${input}  cached ${r.cached ?? 'unreported'}`.padEnd(66) + ` out ${String(output).padStart(5)}  ${spendText(r.usd, r.knownUsd, r.pricingNote)}${r.miss ? '  <- MISS' : ''}`;
+  });
   return ['Estimated spend in USD includes charges with known usage and rates. Your provider account shows billed credits.',
     'model           reqs    input   cache    out  est. USD  coverage',
     ...rows, `Requests without complete usage: ${S.usageUnreported}`, 'Per chat (fully priced requests):', ...(chats.length ? chats : ['  -']), 'Latest requests:', ...rec,
@@ -1151,6 +1174,7 @@ function emitter(res, model, rev, up) {
   const writeThought = (t, isProgress = false) => {
     const counter = isProgress ? '__progressChars' : '__thinkingChars';
     res[counter] = (res[counter] || 0) + t.length;
+    res.__outputBytes = (res.__outputBytes || 0) + Buffer.byteLength(t);
     T('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'thinking_delta', thinking: t } });
   };
   const thinkDelta = (t) => {
@@ -1192,6 +1216,7 @@ function emitter(res, model, rev, up) {
   };
   const send = (t) => {
     if (!t) return; got = true; anyVisible = true; res.__content = true;
+    res.__outputBytes = (res.__outputBytes || 0) + Buffer.byteLength(t);
     if (up && up.onText) up.onText(t.length);
     closeThink();
     if (!textOpen) { idx++; textOpen = true; T('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'text', text: '' } }); }
@@ -1257,6 +1282,7 @@ function emitter(res, model, rev, up) {
         finishedCalls.push({ ...fc, id: c.id || genId('toolu_') });
       }
       const sawTool = finishedCalls.length > 0;
+      for (const c of calls.values()) res.__outputBytes = (res.__outputBytes || 0) + Buffer.byteLength(c.name + c.args);
       closeThink(finishedCalls.find((c) => c.progress)?.progress);
       closeText();
       for (const fc of finishedCalls) {
@@ -1497,9 +1523,12 @@ function logResult(st) {
   if (st.note) extra.push(st.note);
   else if (out === 'ABORT') extra.push('Claude Code closed the request');
   const secs = ((Date.now() - st.t0) / 1000).toFixed(1) + 's';
-  const input = st.usage?.in ?? `~${fmtK(st.est)}`;
-  const output = st.usage?.out == null ? '' : ` output=${st.usage.out} tok`;
-  logL(out, `${('#' + st.id).padEnd(4)} ${st.model}${st.compact ? '  compact' : ''}  msgs=${st.msgs} tools=${st.tools} input=${input} tok${output}  ${secs.padStart(7)}${st.cacheTxt ? '  ' + st.cacheTxt : ''}${extra.length ? '  ' + extra.join(', ') : ''}`);
+  const inputEstimate = st.estimate?.tokens ?? st.est;
+  const outputBytes = st.outputBytes ?? st.outputTarget?.__outputBytes ?? st.res?.__outputBytes ?? 0;
+  const outputEstimate = estimatedOutputTokens(outputBytes);
+  const input = st.usage?.in == null ? `~${inputEstimate}` : `${st.usage.in} tok (~est ${inputEstimate})`;
+  const output = st.usage?.out == null ? `~${outputEstimate}` : `${st.usage.out} tok (~est ${outputEstimate})`;
+  logL(out, `${('#' + st.id).padEnd(4)} ${st.model}${st.compact ? '  compact' : ''}  msgs=${st.msgs} tools=${st.tools} input=${input}${st.usage?.in == null ? ' tok' : ''} output=${output}${st.usage?.out == null ? ' tok' : ''}  ${secs.padStart(7)}${st.cacheTxt ? '  ' + st.cacheTxt : ''}${extra.length ? '  ' + extra.join(', ') : ''}`);
 }
 
 const MODEL_ERR_RE = /model[^.]{0,60}(not found|does not exist|doesn't exist|unknown|invalid|unsupported|not supported|not available|unavailable|no access|not allowed)|(unknown|invalid|unsupported|no such|unrecognized)\s+model|no available (channel|provider)/i;
@@ -1517,7 +1546,7 @@ async function handleMessages(req, res, body0) {
   if (built.compact) S.compaction.requests++;
   if (S.active === 0 && Date.now() - S.lastUse > 30000) recycleAgents(true);   // never reuse connections that sat idle (stale sockets)
   const ac = new AbortController();
-  const st = { id, t0, model: built.model, phase: 'queued', tPhase: t0, nextBeat: t0 + 20000, lastEvent: t0, bytes: 0, chars: 0, estimate, est, estimateMode: S.apiMode, estimatedModel: built.model, heavy, compact: built.compact, msgs: built.chat.messages.length, tools: (built.chat.tools || []).length, ac, att: null, cancelled: false, watch: false, wd: '', wdCount: 0, silenceMs: 0, res, rl: 0, retries: 0, why: '', note: '', outcome: '', single: false, fb: 0 };
+  const st = { id, t0, model: built.model, phase: 'queued', tPhase: t0, nextBeat: t0 + 20000, lastEvent: t0, bytes: 0, chars: 0, estimate, est, estimateMode: S.apiMode, estimatedModel: built.model, heavy, compact: built.compact, msgs: built.chat.messages.length, tools: (built.chat.tools || []).length, ac, att: null, cancelled: false, watch: false, wd: '', wdCount: 0, silenceMs: 0, res, outputBytes: null, outputTarget: null, rl: 0, retries: 0, why: '', note: '', outcome: '', single: false, fb: 0 };
   REQ.set(id, st);
   const setPhase = (p) => { st.phase = p; st.tPhase = Date.now(); };
   res.on('close', () => { if (!res.writableEnded) ac.abort(); });
@@ -1568,8 +1597,10 @@ async function handleMessages(req, res, body0) {
         let used, stopReason, thinkingChars, progressChars;
         if (/text\/event-stream/i.test(ctype)) {
           const target = wantsStream ? res : makeSink();
+          st.outputTarget = target;
           target.__estimate = st.est;
           stopReason = await (r.mode === 'responses' ? streamResponses : streamChat)(r.res, target, r.model, built.rev);
+          st.outputBytes = target.__outputBytes || 0;
           used = target.__usage || null;
           thinkingChars = target.__thinkingChars || 0;
           progressChars = target.__progressChars || 0;
@@ -1579,6 +1610,7 @@ async function handleMessages(req, res, body0) {
           let j; try { j = JSON.parse(t); } catch (_) { throw new Error('unreadable reply from the provider: ' + t.slice(0, 120)); }
           if (j.error || j.status === 'failed') throw providerError(j.error);
           const msg = (r.mode === 'responses' ? fromResponses : fromChat)(j, r.model, built.rev);
+          st.outputBytes = outputBytesFromContent(msg.content);
           used = msg.__usage || null;
           msg.usage = anthropicUsage(used, st.est);
           stopReason = msg.stop_reason;

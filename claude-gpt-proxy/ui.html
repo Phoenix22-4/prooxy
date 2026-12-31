@@ -359,8 +359,9 @@ button.danger { color: var(--danger); }
         <p class="inline-result" id="request-result" role="status"></p>
       </article>
       <article class="panel">
-        <div class="panel-top"><h3 id="recent-heading">Recent reported requests</h3></div>
+        <div class="panel-top"><h3 id="recent-heading">Recent token usage</h3></div>
         <div id="recent" class="table-scroll" tabindex="0" aria-labelledby="recent-heading"><p class="empty">Waiting for the proxy.</p></div>
+        <p class="note">Unmarked counts are provider-reported; "~" counts are local estimates. Output estimates use visible text, exposed thinking and tool arguments; hidden reasoning cannot be estimated. Provider billing records remain authoritative.</p>
       </article>
       <details class="panel">
         <summary>Claude Code chats</summary>
@@ -517,6 +518,11 @@ function costCell(known, complete) {
   return currency.format(known) + (complete ? '' : '<span class="cell-detail">Partial</span>');
 }
 
+function tokenUsageCell(actual, estimated) {
+  const estimate = estimated == null ? '—' : '~' + count.format(estimated);
+  return actual == null ? estimate : count.format(actual) + (estimated == null ? '' : '<span class="cell-detail">' + estimate + '</span>');
+}
+
 function renderUsage(state) {
   const usage = state.cost.reduce((sum, row) => {
     sum.input += row.in;
@@ -603,10 +609,10 @@ function renderActivity(state) {
     '<button type="button" class="danger" id="cancel-' + req.id + '" data-cancel="' + req.id + '"' +
       (activeCancels.has(req.id) ? ' disabled' : '') + '>Cancel</button>',
   ]), 'No requests in flight.');
-  table('recent', [['Request'], ['Model'], ['Input', 1], ['Cached', 1], ['Output', 1], ['Est. USD', 1]], state.recent.slice(0, 8).map((req) => [
+  table('recent', [['Request'], ['Model'], ['Input · actual / est.', 1], ['Cached', 1], ['Output · actual / est.', 1], ['Est. USD', 1]], state.recent.slice(0, 8).map((req) => [
     '#' + req.request + '<span class="cell-detail">' + esc(req.t) + ' · Chat #' + req.chat + '</span>',
-    esc(req.model), formatTokens(req.in), formatTokens(req.cached), formatTokens(req.out), costCell(req.knownUsd, req.usd != null),
-  ]), 'No completed requests with reported usage yet.');
+    esc(req.model), tokenUsageCell(req.in, req.estimatedIn), formatTokens(req.cached), tokenUsageCell(req.out, req.estimatedOut), costCell(req.knownUsd, req.usd != null),
+  ]), 'No completed requests yet.');
   table('chats', [['Chat'], ['Model'], ['Last input', 1], ['Last compaction'], ['Active', 1], ['Requests', 1], ['Folder']], state.chats.map((chat) => [
     '#' + chat.n, esc(chat.model), chat.context ? (chat.context.reported ? '' : '~') + formatTokens(chat.context.input) : '—',
     chat.lastCompact ? chat.lastCompact.completed ? 'Summary delivered' : 'Incomplete' : '—',
