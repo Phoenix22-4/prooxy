@@ -970,7 +970,7 @@ async function callUpstream(built, ctx) {
   const { ac, clientReq, st, setPhase } = ctx;
   let mt = built.maxTokens;
   if (mt && S.maxOutCap) mt = Math.min(mt, S.maxOutCap);
-  let attempt = 0, authTries = 0, rlTries = 0, netWaits = 0, keyTries = 0;
+  let attempt = 0, rlTries = 0, netWaits = 0, keyTries = 0;
   const retried = (why) => { st.retries++; st.why = why; };
   for (let loop = 0; loop < 60; loop++) {
     const wait = S.pauseUntil - Date.now();
@@ -1113,7 +1113,6 @@ async function callUpstream(built, ctx) {
     if ((code === 401 || code === 402 || code === 403 || (code === 429 && /quota|insufficient|balance|billing|credit/i.test(msg))) && cfg.apiKeys.length > 1 && keyTries < cfg.apiKeys.length - 1 && !/unauthorized client/i.test(msg)) {
       keyTries++; S.keyIdx = ((S.keyIdx || 0) + 1) % cfg.apiKeys.length; warn(`key rejected (${code}) - switching to key ${S.keyIdx + 1} of ${cfg.apiKeys.length}`); continue;
     }
-    if (code === 401 && /unauthorized client/i.test(msg) && authTries < 2) { authTries++; retried('unauthorized client'); await sleep(2000, ac.signal); continue; }
     if (code === 429 && rlTries < 8) {
       const ra = parseFloat(r.headers.get('retry-after'));
       const d = ra > 0 ? Math.min(ra, 60) * 1000 : rateDelay(rlTries);

@@ -69,6 +69,12 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   ok(!state.last.body.input.some((x) => x.type === 'reasoning'), 'reasoning from a different model is not sent');
 
   console.log('3. Provider problems are handled');
+  const authAttempts = state.unauthorizedRequests;
+  state.mode = { unauthorizedClient: true };
+  r = await post(base, '/v1/messages', msg({ tools: undefined, thinking: undefined }));
+  ok(r.status === 403 && state.unauthorizedRequests === authAttempts + 1,
+    'provider unauthorized-client errors fail immediately without retrying the paid request',
+    `status=${r.status}, provider attempts=${state.unauthorizedRequests - authAttempts}`);
   state.mode = { rejectReasoningInput: true };
   r = await post(base, '/v1/messages', second);
   ok(r.status === 200 && !state.last.body.input.some((x) => x.type === 'reasoning'), 'reasoning refused by provider -> retried without it', 'status ' + r.status);

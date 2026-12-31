@@ -1,7 +1,7 @@
 'use strict';
 // Small fake provider (Responses + Chat Completions) used only by run-tests.js. It records what the proxy sent.
 const http = require('http');
-const state = { last: null, all: [], mode: {} };
+const state = { last: null, all: [], mode: {}, unauthorizedRequests: 0 };
 const sse = (res, obj) => res.write('data: ' + JSON.stringify(obj) + '\n\n');
 const LONG = 'I need to look at the file first and then decide what to change. '.repeat(8);
 function responses(req, res, b) {
@@ -69,6 +69,11 @@ const server = http.createServer((req, res) => {
       if (req.headers.authorization === 'Bearer test-denied-token') { res.writeHead(401); return res.end(); }
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ data: [{ id: 'gpt-test' }, { id: 'deepseek-test' }, { id: 'gpt-6.1-sol' }] }));
+    }
+    if (state.mode.unauthorizedClient && req.method === 'POST') {
+      state.unauthorizedRequests++;
+      res.writeHead(401, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ error: { message: 'unauthorized client detected' } }));
     }
     if (b.model === 'gpt-nope') { res.writeHead(404, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'The model gpt-nope does not exist or you do not have access to it' } })); }
     const rec = { url: req.url, body: b }; state.last = rec; state.all.push(rec);

@@ -70,6 +70,7 @@ Images, PDFs and text documents are passed on; whether they can be read depends 
 - **Auto-compact:** Claude Code assumes a large window for Claude model names. Run `claude-proxy settings`, restart Claude Code, and check `claude-proxy context`.
 - If startup warns that `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is above the proxy target, lower that value in Claude Code's `settings.json` and restart Claude Code. Existing explicit settings are preserved.
 - **Provider says `unauthorized client detected` or rejects a prompt with 401:** the provider rejected the credential or client. Check the key and account with the provider; the proxy cannot override provider-side authorization.
+- An `unauthorized client` rejection is returned immediately; the proxy does not retry the same rejected request.
 - **Long first response:** the proxy reuses keep-alive connections and local translation is small, but a large conversation still has to be processed by the provider. Use `/compact` to summarize locally before continuing.
 - **WebSearch:** it runs on Anthropic's servers, so it cannot work through another provider.
 - **A tool call fails:** the model sent bad arguments. The proxy repairs common mistakes; a stronger model makes fewer.
