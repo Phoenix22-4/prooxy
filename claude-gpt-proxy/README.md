@@ -2,6 +2,10 @@
 
 Use Claude Code with any provider that speaks the OpenAI format. Needs Node.js 18+ and Claude Code.
 
+[![GitHub stars](https://img.shields.io/github/stars/Phoenix22-4/prooxy?style=social)](https://github.com/Phoenix22-4/prooxy/stargazers)
+
+If this project is useful, please [star it](https://github.com/Phoenix22-4/prooxy) and share the repository with others.
+
 ## Install
 
 Windows (PowerShell):
@@ -111,3 +115,7 @@ The proxy translates formats. How well the model reasons and uses tools depends 
 ## Tests
 
 `node tests/run-tests.js`, `node tests/v6-tests.js` (written for Linux) and `node tests/v6-extra.js`. All use a fake provider.
+
+## License
+
+Claude GPT Proxy is open source and available under the [MIT License](../LICENSE). You may use, modify, and redistribute it, including commercially, provided you retain the copyright and license notice.
