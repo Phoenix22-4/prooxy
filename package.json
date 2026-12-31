@@ -1,9 +1,21 @@
 {
   "name": "claude-gpt-proxy",
   "version": "6.0.0",
-  "description": "Use Claude Code with any OpenAI-compatible provider",
-  "license": "MIT",
-  "bin": { "claude-proxy": "claude-gpt-proxy/cli.js", "cproxy": "claude-gpt-proxy/cli.js" },
-  "files": ["claude-gpt-proxy/"],
-  "engines": { "node": ">=18" }
+  "description": "Use Claude Code with any provider: OpenAI Responses, OpenAI Chat Completions or Anthropic format. Providers, tokens, routes, thinking blocks, cheap compaction and a dashboard.",
+  "bin": {
+    "claude-proxy": "claude-gpt-proxy/cli.js",
+    "cproxy": "claude-gpt-proxy/cli.js"
+  },
+  "files": [
+    "claude-gpt-proxy/",
+    "README.md"
+  ],
+  "scripts": {
+    "start": "node claude-gpt-proxy/claude-gpt-proxy.js",
+    "test": "node claude-gpt-proxy/tests/run-tests.js && node claude-gpt-proxy/tests/v6-tests.js && node claude-gpt-proxy/tests/cli-v6-tests.js"
+  },
+  "engines": { "node": ">=18" },
+  "repository": { "type": "git", "url": "git+https://github.com/Phoenix22-4/prooxy.git" },
+  "keywords": ["claude-code", "proxy", "openai", "anthropic", "llm-gateway"],
+  "license": "MIT"
 }

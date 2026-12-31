@@ -255,6 +255,8 @@ button.danger { color: var(--danger); }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
 }
+.link-button{background:none;border:0;padding:0;color:inherit;font:inherit;text-decoration:underline;cursor:pointer}
+.link-button:focus-visible{outline:2px solid currentColor;outline-offset:2px}
 </style>
 </head>
 <body>
@@ -317,11 +319,6 @@ button.danger { color: var(--danger); }
           <dl class="facts" id="reasoning-facts"></dl>
           <p class="note">Press <kbd>Ctrl+O</kbd> in Claude Code to reveal thinking summaries and progress notes in the verbose transcript.</p>
         </article>
-        <article class="panel">
-          <div class="panel-top"><h3>Providers &amp; model windows</h3></div>
-          <dl class="facts" id="provider-facts"></dl>
-          <p class="note">Add a provider with <code>claude-proxy provider add</code>, then pick it in Claude Code with <code>/model name/model</code>.</p>
-        </article>
       </div>
     </section>
 
@@ -340,6 +337,18 @@ button.danger { color: var(--danger); }
           <p class="note" id="provider-pricing" hidden><a href="https://agentrouter.org/api/pricing">AgentRouter public rates</a> · <a href="https://agentrouter.org/console/log">AgentRouter billing history</a></p>
         </details>
       </article>
+    </section>
+
+    <section id="providers" aria-labelledby="providers-heading">
+      <div class="section-heading"><h2 id="providers-heading">Providers and savings</h2></div>
+      <div class="panel">
+        <p class="note">Click a provider to see its details and to run commands on it. The first one marked default gets requests that no route or model list claims.</p>
+        <div id="provider-table" class="table-scroll" tabindex="0" aria-label="Providers"><p class="empty">Waiting for the proxy.</p></div>
+      </div>
+      <div class="panel">
+        <h3>What the proxy kept out of your bills</h3>
+        <dl class="facts" id="savings"></dl>
+      </div>
     </section>
 
     <section id="activity" aria-labelledby="activity-heading">
@@ -463,6 +472,7 @@ const esc = (value) => String(value ?? '—').replace(/[&<>"]/g, (ch) => ({ '&':
 const formatTokens = (value) => value == null ? '—' : count.format(value);
 const activeCancels = new Set();
 let connected = false;
+let selectedProvider = '';
 let commandPending = false;
 let pendingState;
 let lastUpdate = '';
@@ -549,15 +559,7 @@ function renderUsage(state) {
   $('provider-pricing').hidden = new URL(state.provider).hostname !== 'agentrouter.org';
 }
 
-function renderProviders(state) {
-  const rows = [];
-  for (const p of state.providers || []) rows.push([p.name, (p.up ? 'Running · ' : 'DOWN · ') + p.model]);
-  for (const [model, v] of Object.entries(state.compaction.models || {})) rows.push([model, formatTokens(v.window) + ' tokens (' + v.source + ')']);
-  facts('provider-facts', rows.length ? rows : [['Model windows', 'None reported by the provider yet']]);
-}
-
 function renderConversation(state) {
-  renderProviders(state);
   const cp = state.compaction;
   const chat = state.chats.filter((item) => item.context).sort((a, b) => a.idle - b.idle)[0];
   const context = chat?.context;
@@ -569,8 +571,7 @@ function renderConversation(state) {
   $('context-progress').value = context?.input ?? 0;
   facts('compact-facts', [
     ['Default client cap', formatTokens(cp.window) + ' tokens'],
-    ['Upstream context limit', formatTokens(cp.models?.[chat?.model]?.window ?? cp.contextWindow) + (cp.models?.[chat?.model] ? ' tokens (from ' + cp.models[chat.model].source + ')' : ' tokens (assumed)')],
-    ['Summary written by', cp.mode === 'local' ? 'The proxy (0 tokens)' : 'Your model'],
+    ['Upstream context limit', formatTokens(cp.contextWindow) + ' tokens'],
     ['Summaries delivered', cp.completed + ' of ' + cp.requests + ' requested'],
   ]);
 
@@ -647,6 +648,28 @@ function renderControls(state) {
   setText('snippet', JSON.stringify(state.snippet, null, 2));
 }
 
+function renderProviders(state) {
+  const list = state.providers || [];
+  const hub = state.hub || {};
+  table('provider-table', [['Provider'], ['Format'], ['Model'], ['Running', 1], ['Waiting', 1], ['OK', 1], ['Failed', 1], ['Tokens in', 1], ['Spend', 1], ['Token from']],
+    list.map((p) => ['<button type="button" class="link-button" data-provider="' + esc(p.name) + '">' + esc(p.name) + (p.isDefault ? ' ★' : '') + (p.name === (hub.selected || '') ? ' (shown)' : '') + '</button>',
+      esc(p.format), esc(p.model), count.format(p.running), count.format(p.waiting), count.format(p.ok), count.format(p.fail), count.format(p.in),
+      p.usd == null ? '—' : currency.format(p.usd), p.fromRequest ? 'Claude Code request' : p.keys + ' key' + (p.keys === 1 ? '' : 's') + (p.keyNotes && p.keyNotes.length ? ' ⚠ ' + esc(p.keyNotes.join('; ')) : '')]),
+    'No provider is running.');
+  document.querySelectorAll('[data-provider]').forEach((b) => { b.onclick = () => { selectedProvider = b.dataset.provider; fetchState(); }; });
+  const c = hub.compaction || {}, sv = hub.saver || {}, ad = hub.adaptive || {};
+  facts('savings', [
+    ['Compaction mode', (c.mode || '—') + (c.mode === 'local' ? ' (0 tokens)' : c.mode === 'condensed' ? ' (short transcript)' : '')],
+    ['Compactions', (c.condensed || 0) + ' condensed · ' + (c.local || 0) + ' local · ' + (c.fallback || 0) + ' fell back to local'],
+    ['Tokens kept out by compaction', '≈ ' + count.format(c.savedTokens || 0)],
+    ['Old tool results trimmed', '≈ ' + count.format(Math.round((sv.trimmedChars || 0) / 3.7)) + ' tokens in ' + count.format(sv.requests || 0) + ' requests'],
+    ['Steps run at lower effort', count.format(ad.lowered || 0)],
+    ['Moved to another provider', count.format(hub.failover || 0)],
+    ['Proxy memory', (hub.mem || 0) + ' MB · up ' + count.format(hub.upMin || 0) + ' min'],
+    ['Proxy key', hub.authKey ? 'required' : 'not set (local only)'],
+  ]);
+}
+
 function render(state) {
   connected = true;
   $('runtime').disabled = false;
@@ -660,7 +683,8 @@ function render(state) {
   setText('updated', 'Updated ' + lastUpdate);
   setText('version', 'v' + state.version);
   setText('uptime', 'Up ' + count.format(state.upMin) + ' min');
-  setText('headline-model', state.model + ' · ' + (state.api.now === 'responses' ? 'Responses API' : 'Chat Completions API') + ' · v' + state.version);
+  setText('headline-model', ((state.hub && state.hub.multi) ? (state.hub.selected + ': ') : '') + state.model + ' · ' + ({ responses: 'Responses API', chat: 'Chat Completions API', anthropic: 'Anthropic format' }[state.api.now] || state.api.now) + ' · v' + state.version);
+  renderProviders(state);
   renderUsage(state);
   renderConversation(state);
   renderActivity(state);
@@ -669,7 +693,7 @@ function render(state) {
 
 async function fetchState() {
   try {
-    const response = await fetch('/api/state', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+    const response = await fetch('/api/state' + (selectedProvider ? '?provider=' + encodeURIComponent(selectedProvider) : ''), { cache: 'no-store', signal: AbortSignal.timeout(5000) });
     if (!response.ok) throw new Error('HTTP ' + response.status);
     render(await response.json());
   } catch (error) {
@@ -693,7 +717,7 @@ async function sendCommand(command) {
   const response = await fetch('/api/command', {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-proxy-ui': '1' },
-    body: JSON.stringify({ command }),
+    body: JSON.stringify({ command, provider: selectedProvider }),
     signal: AbortSignal.timeout(command === 'doctor' ? 125000 : 15000),
   });
   const result = await response.json();

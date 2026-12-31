@@ -1,0 +1,89 @@
+{
+  "baseUrl": "https://your-provider.example",
+  "apiKey": "",
+  "model": "gpt-6.2-sol",
+  "aliases": {
+    "sol": "",
+    "astra": "gpt-6-astra"
+  },
+  "slots": {
+    "haiku": "sol",
+    "sonnet": "sol",
+    "opus": "astra",
+    "fable": "astra"
+  },
+  "syncSettings": true,
+  "settingsPath": "",
+  "tiers": {
+    "haiku": {
+      "effort": "low",
+      "summary": "concise",
+      "thinkChars": 0,
+      "thinkStyle": "full",
+      "verbosity": "low"
+    },
+    "sonnet": {
+      "effort": "",
+      "summary": "effort",
+      "thinkChars": 0,
+      "thinkStyle": "full",
+      "verbosity": "medium"
+    },
+    "opus": {
+      "effort": "client",
+      "summary": "effort",
+      "thinkChars": 0,
+      "thinkStyle": "full",
+      "verbosity": "high"
+    },
+    "fable": {
+      "effort": "high",
+      "summary": "detailed",
+      "thinkChars": 0,
+      "thinkStyle": "full",
+      "verbosity": "high"
+    }
+  },
+  "stream": "auto",
+  "reasoningEffort": "auto",
+  "contextWindow": 200000,
+  "autoCompactWindow": 120000,
+  "maxEffort": "high",
+  "verbosity": "auto",
+  "maxToolResultChars": 80000,
+  "requestsPerMinute": 0,
+  "thinking": "auto",
+  "behavior": "on",
+  "retries": 5,
+  "concurrency": 3,
+  "maxConcurrency": 6,
+  "promptCacheKey": true,
+  "cacheRetention": "",
+  "prices": {
+    "gpt-6.2-sol": {
+      "in": 4,
+      "out": 20
+    }
+  },
+  "thinkLive": true,
+  "thinkLiveMinChars": 0,
+  "echoReasoning": true,
+  "chatReasoningEcho": "auto",
+  "chatEffortWithTools": "auto",
+  "passthroughModels": true,
+  "inlineThink": true,
+  "extraBody": [
+    {
+      "match": "^deepseek",
+      "mode": "chat",
+      "body": {
+        "thinking": {
+          "type": "enabled"
+        }
+      }
+    }
+  ],
+  "ui": true,
+  "openUi": true,
+  "modelCheck": true
+}

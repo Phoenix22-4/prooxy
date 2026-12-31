@@ -34,6 +34,8 @@ New in proxy.config.json: aliases, slots, tiers.<tier>.{effort,summary,thinkChar
 === DIFFERENT MODEL IN DIFFERENT FOLDERS / CHATS (sol in one, astra in another, at the same time) ===
 Every Claude Code chat tells the proxy which model it wants, and the proxy follows each chat separately.
  1) Per chat, while running:   /model   inside that chat (the proxy follows at once; other chats are not affected)
+ 2) Per window:                claude-astra.cmd  /  claude-sol.cmd   (run from the folder you want; they use  claude --model <name>)
+                               Copy them to a folder that is on your PATH, or run them with the full path (in PowerShell: .\claude-astra.cmd).
  3) Per folder, permanently:   copy project-astra.settings.local.json.example to  <your folder>\.claude\settings.local.json
                                (new chats opened in that folder start on astra; all other folders keep sol)
  4) From the proxy window:     chats  (see every chat)   model astra @2  (move chat #2 to astra)   model auto @2  (back)

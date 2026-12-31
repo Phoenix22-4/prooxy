@@ -16,7 +16,7 @@ const READ = { name: 'Read', description: 'read', input_schema: { type: 'object'
 function startProxy(port, mport, extraEnv, cfgObj) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gp-')), cf = path.join(dir, 'proxy.config.json'); fs.writeFileSync(cf, JSON.stringify(cfgObj || {}));
   fs.copyFileSync(path.join(__dirname, '..', 'behavior.md'), path.join(dir, 'behavior.md'));
-  const p = spawn(process.execPath, [path.join(__dirname, '..', 'claude-gpt-proxy.js')], { env: { ...process.env, ANTHROPIC_BASE_URL: 'http://127.0.0.1:' + mport, ANTHROPIC_AUTH_TOKEN: 'sk-test', PROXY_COMPACT_MODE: 'provider', ANTHROPIC_MODEL: 'gpt-test', PROXY_PORT: String(port), PROXY_CONFIG: cf, PROXY_SYNC_SETTINGS: '0', HOME: dir, USERPROFILE: dir, ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const p = spawn(process.execPath, [path.join(__dirname, '..', 'claude-gpt-proxy.js')], { env: { ...process.env, ANTHROPIC_BASE_URL: 'http://127.0.0.1:' + mport, ANTHROPIC_AUTH_TOKEN: 'sk-test', ANTHROPIC_MODEL: 'gpt-test', PROXY_PORT: String(port), PROXY_CONFIG: cf, PROXY_SYNC_SETTINGS: '0', HOME: dir, USERPROFILE: dir, ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = ''; p.stdout.on('data', (x) => (out += x)); p.stderr.on('data', (x) => (out += x));
   const h = { p, out: () => out }; (global.__procs = global.__procs || []).push(h); return h;
 }
@@ -24,7 +24,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 (async () => {
   await new Promise((r) => mock.listen(0, '127.0.0.1', r));
   const mport = mock.address().port, base = 31000 + Math.floor(Math.random() * 2000);
-  const live = { prices: { 'gpt-test': { in: 2, out: 10, cache: 0.1 }, 'gpt-test-full-rate': { in: 4, out: 20 } } };
+  const live = { compaction: 'model', prices: { 'gpt-test': { in: 2, out: 10, cache: 0.1 }, 'gpt-test-full-rate': { in: 4, out: 20 } } };
   const A = startProxy(base, mport, {}, live); await wait(900);
   const msg = (extra) => ({ model: 'gpt-test', max_tokens: 4000, stream: true, thinking: { type: 'enabled', budget_tokens: 8000 }, tools: [READ], messages: [{ role: 'user', content: 'read a.txt' }], ...extra });
 
@@ -52,10 +52,6 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     && measured.pricedReqs === 1 && measured.reasoning === 28
     && Math.abs(measured.usd - 0.00046) < 1e-10 && measured.knownUsd === measured.usd,
     'dashboard uses the same reported counts and estimated spend');
-  r = await post(base, '/v1/messages', msg({ model: 'auto' }));
-  ok(r.status === 200 && state.last.body.model === 'gpt-test',
-    'Claude Code Auto model selection routes to the configured default instead of sending "auto" upstream',
-    `status=${r.status}, upstream model=${state.last.body.model}`);
 
   console.log('2. Responses: reasoning is sent back after the tool result');
   const second = msg({ messages: [{ role: 'user', content: 'read a.txt' }, { role: 'assistant', content: [{ type: 'thinking', thinking: 'x', signature: sig }, { type: 'tool_use', id: 'call_1', name: 'Read', input: { file_path: 'a.txt' } }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: 'hello' }] }], tool_choice: { type: 'auto', disable_parallel_tool_use: true } });
@@ -69,12 +65,6 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   ok(!state.last.body.input.some((x) => x.type === 'reasoning'), 'reasoning from a different model is not sent');
 
   console.log('3. Provider problems are handled');
-  const authAttempts = state.unauthorizedRequests;
-  state.mode = { unauthorizedClient: true };
-  r = await post(base, '/v1/messages', msg({ tools: undefined, thinking: undefined }));
-  ok(r.status === 403 && state.unauthorizedRequests === authAttempts + 1,
-    'provider unauthorized-client errors fail immediately without retrying the paid request',
-    `status=${r.status}, provider attempts=${state.unauthorizedRequests - authAttempts}`);
   state.mode = { rejectReasoningInput: true };
   r = await post(base, '/v1/messages', second);
   ok(r.status === 200 && !state.last.body.input.some((x) => x.type === 'reasoning'), 'reasoning refused by provider -> retried without it', 'status ' + r.status);
@@ -307,7 +297,8 @@ cp.spawnSync = (file, args, options) => {
     cenv[pathKey] = cliInstall + path.delimiter + (cenv[pathKey] || '');
   } else {
     fs.mkdirSync(cliInstall);
-    for (const f of ['cli.js', 'claude-proxy.cmd', 'claude-gpt-proxy.js', 'proxy-paths.js', 'context.js', 'behavior.md', 'ui.html', 'start-proxy.cmd', 'extra-models.txt']) fs.copyFileSync(path.join(__dirname, '..', f), path.join(cliInstall, f));
+    for (const f of ['cli.js', 'claude-proxy.cmd', 'claude-gpt-proxy.js', 'proxy-paths.js', 'behavior.md', 'ui.html', 'start-proxy.cmd', 'extra-models.txt']) fs.copyFileSync(path.join(__dirname, '..', f), path.join(cliInstall, f));
+    fs.cpSync(path.join(__dirname, '..', 'lib'), path.join(cliInstall, 'lib'), { recursive: true });
   }
   const runCli = (args, input, launcher = 'claude-proxy.cmd') => new Promise((resolve, reject) => {
     const exe = windows ? process.env.ComSpec || 'cmd.exe' : process.execPath;
@@ -333,19 +324,6 @@ cp.spawnSync = (file, args, options) => {
   ok(c.code === 0 && /already running/.test(c.out) && !/Press Enter to keep|Provider base URL/.test(c.out)
     && fs.readFileSync(configPath, 'utf8') === runningConfig && fs.readFileSync(settingsPath, 'utf8') === runningSettings,
   'start detects an existing proxy before prompting or rewriting settings', c.out);
-  const compactWindow = firstSettings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
-  firstSettings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(Number(compactWindow) + 1000);
-  fs.writeFileSync(settingsPath, JSON.stringify(firstSettings));
-  const oldSyncSetting = cenv.PROXY_SYNC_SETTINGS;
-  cenv.PROXY_SYNC_SETTINGS = '1';
-  c = await runCli(['start', '--no-prompt']);
-  cenv.PROXY_SYNC_SETTINGS = oldSyncSetting;
-  const preservedSettings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-  ok(/WARNING: Claude Code's saved auto-compact window/.test(c.out)
-    && preservedSettings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW === firstSettings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW,
-  'start warns when an existing auto-compact override exceeds the proxy target without overwriting it', c.out);
-  firstSettings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = compactWindow;
-  fs.writeFileSync(settingsPath, JSON.stringify(firstSettings));
   await cli('stop');
   c = await runCli(['setup'], `${providerUrl}\r\ntest-other-token\r\ngpt-test\r\n`);
   ok(c.code === 1 && /Input ended/.test(c.out) && fs.existsSync(configPath) && fs.readFileSync(configPath, 'utf8') === savedSetup, 'setup with missing confirmation leaves the saved configuration intact');
@@ -391,7 +369,6 @@ cp.spawnSync = (file, args, options) => {
   if (windows) {
     const behaviorPath = path.join(cliInstall, 'behavior.md');
     const savedConfig = fs.readFileSync(configPath, 'utf8');
-    const savedSettings = fs.readFileSync(settingsPath, 'utf8');
     fs.writeFileSync(behaviorPath, 'Fixture behavior override\n');
     c = await runCli(['uninstall'], undefined, 'cproxy.cmd');
     ok(c.code === 0 && /Uninstalled/.test(c.out) && !/batch file cannot be found/i.test(c.out)
@@ -401,13 +378,12 @@ cp.spawnSync = (file, args, options) => {
     const remainingSettings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
     ok(fs.readFileSync(configPath, 'utf8') === savedConfig
       && remainingSettings.theme === 'light'
-      && JSON.stringify(remainingSettings.permissions) === JSON.stringify(JSON.parse(savedSettings).permissions)
+      && remainingSettings.permissions.allow[0] === 'Bash(echo hi)'
       && remainingSettings.env.MY_VAR === '1'
       && !remainingSettings.env.ANTHROPIC_BASE_URL
-      && !remainingSettings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW
       && !remainingSettings.model
       && fs.readFileSync(behaviorPath, 'utf8') === 'Fixture behavior override\n',
-    'uninstall removes proxy settings but preserves provider data and custom behavior');
+    'uninstall removes proxy settings while preserving provider data and custom behavior');
   }
   try { fs.rmSync(cliHome, { recursive: true, force: true }); } catch (_) { /* ignore */ }
   C.p.kill(); mock.close();

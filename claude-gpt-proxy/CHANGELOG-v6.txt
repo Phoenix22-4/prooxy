@@ -1,23 +1,44 @@
-v6.0 - what is new (plain words)
+v6.0 - what is new, in plain words
 
-1. Compaction was not happening when it should
-   Cause: Claude Code assumes a 1M window for Claude model names, even through a proxy, while your provider holds less.
-   Now: the proxy sets CLAUDE_CODE_AUTO_COMPACT_WINDOW, reads each model's real size from the provider, and answers
-   "prompt is too long" with the numbers so Claude Code compacts.
-2. /compact costs no tokens by default. The proxy writes the summary from the transcript (requests, files, commands,
-   errors, last replies). It is less clever than a model summary. To use your model instead: claude-proxy compact provider
-3. Providers that only have /chat/completions now work (a plain 404 on /responses switches over).
-4. opus / fable no longer go to a hard-coded "gpt-6-astra"; they use your model unless you choose another.
-5. Token counts are estimated when the provider sends none.
-6. Up to 12 requests at once by default (was 6).
-7. New commands: update, version, context, compact. uninstall now also removes the proxy from Claude Code's settings
-   (--purge also deletes keys and logs). Install with npm on any system.
-8. behavior.md: rules for parallel tools, skills and honest tool results.
-9. Several providers at once: claude-proxy provider add <name> <url> <model> --token <key>, then /model <name>/<model>.
-   Each provider runs in its own engine behind one address (hub.js), so one cannot stall another.
-10. Dashboard: new panel with providers and model context sizes.
-11. Tool calls appear one at a time, as each is ready, instead of all together at the end.
-12. A large output repeated word for word (same file read twice) is sent once.
-13. WebSearch now says it is unavailable (0 tokens) instead of letting the model guess.
-14. The old "gpt-6-astra" line is removed from your config at start; claude-astra.cmd is gone.
-15. install.sh for macOS and Linux.
+WHY V6
+v5 worked well with ONE provider. v6 is built for many: any OpenAI-style or Anthropic-style provider, each with its own token, and one command line for everything.
+
+NEW
+1. Many providers at once ("providers" in proxy.config.json). Each has its own URL, token, format, limits, queue, cost and learned settings.
+2. Tokens are read from where YOU say: an environment variable name, a file, a key file the command makes for you (not in the config), or the token Claude Code sends. Nothing is built into the code. The old built-in price for one gateway was removed; set "prices" yourself.
+3. Provider choice is explicit: provider/model, "routes" (haiku/sonnet/opus/fable or any name), a "models" list per provider, else the default provider. No guessing from model names.
+4. Anthropic-format providers are supported (format "anthropic"): the request goes on as it is, the answer streams back unchanged, with queue, retries, key rotation, usage and cost.
+5. Failover: "fallback": ["other"] on a provider. If it is down before the answer starts, the next provider answers and Claude Code sees no error.
+6. Compaction: "condensed" (default, about 80-90 % fewer tokens), "local" (0 tokens, the proxy writes the summary), "model" (Claude Code's own way). If the model fails, the local summary is used, so /compact never fails.
+7. Adaptive effort against overthinking: low effort after a search or a good edit, at most medium after a Read or a command, full effort on a new message or after an error.
+8. Credit saving: old tool results are trimmed in steady steps (the provider cache keeps working); "claude-proxy savings" shows the numbers.
+9. The number of requests run at once follows the provider (halves on rate limits, grows back one at a time).
+10. Claude identity mode: "claude-proxy settings --identity" keeps Claude's model names in Claude Code; routes decide what answers; each tier (haiku, sonnet, opus, fable) keeps its own working profile.
+11. Memory and size: request bodies over maxBodyMb (64) get 413; slow clients are paused (Anthropic-format providers); steady memory measured (tests/stress.js).
+12. Dashboard: providers table, savings, per-provider details and commands. /metrics for Prometheus.
+13. Commands: provider add/list/remove/default/key/test, route, compaction, savings, update, version, autostart, uninstall [--purge].
+14. Install: Windows one-liner, Linux/macOS one-liner (install.sh), npm (npm install -g github:Phoenix22-4/prooxy), git. "claude-proxy update" works for all of them and keeps your settings.
+15. The config file is watched: save it and the running proxy reloads.
+16. Optional proxyKey: clients must send it (use this if you listen on more than 127.0.0.1).
+17. behavior.md: parallel tool calls and the Skill tool are explained to the model. tool_reference blocks (tool search) are turned into text.
+
+FIXED
+- Learned settings of one provider could affect another (now one engine per provider).
+- The installer copied a fixed file list and would have lost the new lib folder (now copies it as a whole).
+- Uninstall left Claude Code pointing at a dead proxy (now it removes the proxy settings, with a backup, unless you say --keep-settings).
+- A second provider could inherit the first one's model from the top of the config (the first "provider add" moves the old settings into provider "default").
+- The second model name "astra" had a built-in default; it is now your main model unless you set one.
+
+KEPT FROM 5.x
+Thinking blocks that survive tool calls, tool repair for Claude Code's tools, compaction guards, the usage and cache report, the model check at start, /model per chat, installer, dashboard.
+
+UPGRADE
+Windows:      claude-proxy update      (or run the install one-liner again)
+Linux/macOS:  claude-proxy update      (or run install.sh again)
+npm:          claude-proxy update      (runs npm install -g for you)
+Your proxy.config.json and token files are kept. A single-provider config keeps working; the first "claude-proxy provider add" moves it into a provider called "default".
+
+NOT DONE (honest list)
+- WebSearch (Claude Code's server-side search tool) needs a search service; not included.
+- Tool arguments are sent when complete, not piece by piece (needed for the repairs).
+- Not tested with a real provider or a real Claude Code session. Windows-only steps (proxy window, PATH, autostart) were not run on Windows by the author of this version.

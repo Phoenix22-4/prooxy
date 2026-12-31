@@ -1,7 +1,7 @@
 'use strict';
 // Small fake provider (Responses + Chat Completions) used only by run-tests.js. It records what the proxy sent.
 const http = require('http');
-const state = { last: null, all: [], mode: {}, unauthorizedRequests: 0 };
+const state = { last: null, all: [], mode: {} };
 const sse = (res, obj) => res.write('data: ' + JSON.stringify(obj) + '\n\n');
 const LONG = 'I need to look at the file first and then decide what to change. '.repeat(8);
 function responses(req, res, b) {
@@ -48,6 +48,17 @@ function responses(req, res, b) {
   sse(res, { type: 'response.completed', response: { status: 'completed', usage, output: [reasoning] } });
   res.end();
 }
+function anthropic(req, res, b) {   // a provider that already speaks the Anthropic Messages API
+  const w = (ev, d) => res.write(`event: ${ev}\ndata: ${JSON.stringify(d)}\n\n`);
+  if (!b.stream) { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ id: 'msg_x', type: 'message', role: 'assistant', model: b.model, content: [{ type: 'text', text: 'native hello' }], stop_reason: 'end_turn', usage: { input_tokens: 11, output_tokens: 3 } })); }
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  w('message_start', { type: 'message_start', message: { id: 'msg_x', type: 'message', role: 'assistant', model: b.model, content: [], usage: { input_tokens: 25, cache_read_input_tokens: 5, output_tokens: 1 } } });
+  w('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
+  w('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'native hello' } });
+  w('content_block_stop', { type: 'content_block_stop', index: 0 });
+  w('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 7 } });
+  w('message_stop', { type: 'message_stop' }); res.end();
+}
 function chat(req, res, b) {
   const m = state.mode;
   if (m.rejectReasoningContent && (b.messages || []).some((x) => x.reasoning_content !== undefined)) { res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'unknown field reasoning_content' } })); }
@@ -70,13 +81,10 @@ const server = http.createServer((req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ data: [{ id: 'gpt-test' }, { id: 'deepseek-test' }, { id: 'gpt-6.1-sol' }] }));
     }
-    if (state.mode.unauthorizedClient && req.method === 'POST') {
-      state.unauthorizedRequests++;
-      res.writeHead(401, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ error: { message: 'unauthorized client detected' } }));
-    }
     if (b.model === 'gpt-nope') { res.writeHead(404, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'The model gpt-nope does not exist or you do not have access to it' } })); }
-    const rec = { url: req.url, body: b }; state.last = rec; state.all.push(rec);
+    const rec = { url: req.url, body: b, headers: req.headers }; state.last = rec; state.all.push(rec);
+    if (state.mode.failStatus && !req.url.endsWith('/models')) { res.writeHead(state.mode.failStatus, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'upstream is down' } })); }
+    if (req.url.endsWith('/v1/messages')) return anthropic(req, res, b);
     if (req.url.endsWith('/responses')) return responses(req, res, b);
     if (req.url.endsWith('/chat/completions')) return chat(req, res, b);
     res.writeHead(404); res.end('{}');

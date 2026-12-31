@@ -1,0 +1,6 @@
+{
+  "model": "gpt-6-astra",
+  "env": {
+    "ANTHROPIC_MODEL": "gpt-6-astra"
+  }
+}

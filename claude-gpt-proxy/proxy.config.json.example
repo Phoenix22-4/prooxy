@@ -1,80 +1,66 @@
 {
-  "compactMode": "local",
-  "baseUrl": "https://your-provider.example",
-  "apiKey": "",
-  "model": "gpt-6.2-sol",
-  "syncSettings": true,
-  "settingsPath": "",
-  "tiers": {
-    "haiku": {
-      "effort": "low",
-      "summary": "concise",
-      "thinkChars": 0,
-      "thinkStyle": "full",
-      "verbosity": "low"
-    },
-    "sonnet": {
-      "effort": "",
-      "summary": "effort",
-      "thinkChars": 0,
-      "thinkStyle": "full",
-      "verbosity": "medium"
-    },
-    "opus": {
-      "effort": "client",
-      "summary": "effort",
-      "thinkChars": 0,
-      "thinkStyle": "full",
-      "verbosity": "high"
-    },
-    "fable": {
-      "effort": "high",
-      "summary": "detailed",
-      "thinkChars": 0,
-      "thinkStyle": "full",
-      "verbosity": "high"
-    }
-  },
-  "stream": "auto",
-  "reasoningEffort": "auto",
-  "contextWindow": 200000,
-  "autoCompactWindow": 120000,
-  "maxEffort": "high",
-  "verbosity": "auto",
-  "maxToolResultChars": 80000,
-  "requestsPerMinute": 0,
-  "thinking": "auto",
-  "behavior": "on",
-  "retries": 5,
-  "concurrency": 3,
-  "maxConcurrency": 6,
-  "promptCacheKey": true,
-  "cacheRetention": "",
-  "prices": {
-    "gpt-6.2-sol": {
-      "in": 4,
-      "out": 20
-    }
-  },
-  "thinkLive": true,
-  "thinkLiveMinChars": 0,
-  "echoReasoning": true,
-  "chatReasoningEcho": "auto",
-  "chatEffortWithTools": "auto",
-  "passthroughModels": true,
-  "inlineThink": true,
-  "extraBody": [
-    {
-      "match": "^deepseek",
-      "mode": "chat",
-      "body": {
-        "thinking": {
-          "type": "enabled"
+  "providers": {
+    "agentrouter": {
+      "baseUrl": "https://your-gateway.example",
+      "format": "auto",
+      "apiKeyEnv": "GATEWAY_KEY",
+      "model": "gpt-x",
+      "models": [
+        "gpt-*"
+      ],
+      "fallback": [
+        "deepseek"
+      ],
+      "concurrency": 4,
+      "prices": {
+        "gpt-x": {
+          "in": 2,
+          "out": 10,
+          "cache": 0.2
         }
       }
+    },
+    "deepseek": {
+      "baseUrl": "https://api.deepseek.example/anthropic",
+      "format": "anthropic",
+      "apiKeyFile": "C:\\Users\\You\\keys\\deepseek.key",
+      "model": "deepseek-chat",
+      "models": [
+        "deepseek-*"
+      ],
+      "slots": {
+        "haiku": "deepseek-chat"
+      }
+    },
+    "other": {
+      "baseUrl": "https://third-party.example/v1",
+      "format": "chat",
+      "apiKeyFrom": "request",
+      "model": "some-model",
+      "headers": {
+        "x-team": "abc"
+      }
     }
-  ],
-  "ui": true,
-  "openUi": true,
-  "modelCheck": true
+  },
+  "defaultProvider": "agentrouter",
+  "routes": {
+    "haiku": "deepseek/deepseek-chat",
+    "sonnet": "agentrouter/gpt-x",
+    "opus": "agentrouter/gpt-x",
+    "fable": "agentrouter/gpt-x"
+  },
+  "compaction": "condensed",
+  "adaptive": {
+    "mode": "on"
+  },
+  "saver": {
+    "trim": true,
+    "over": 3000,
+    "keepRecent": 14,
+    "step": 10
+  },
+  "proxyKey": "",
+  "maxBodyMb": 64,
+  "updateRepo": "Phoenix22-4/prooxy",
+  "openUi": true
 }

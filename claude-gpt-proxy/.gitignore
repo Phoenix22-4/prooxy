@@ -2,5 +2,8 @@
 /proxy.config.json.*.tmp
 /settings.json
 /extra-keys.txt
+/keys/
 /logs/
 .env*
+node_modules/
+*.tgz
