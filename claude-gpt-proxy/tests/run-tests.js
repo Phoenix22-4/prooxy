@@ -52,6 +52,10 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     && measured.pricedReqs === 1 && measured.reasoning === 28
     && Math.abs(measured.usd - 0.00046) < 1e-10 && measured.knownUsd === measured.usd,
     'dashboard uses the same reported counts and estimated spend');
+  r = await post(base, '/v1/messages', msg({ model: 'auto' }));
+  ok(r.status === 200 && state.last.body.model === 'gpt-test',
+    'Claude Code Auto model selection routes to the configured default instead of sending "auto" upstream',
+    `status=${r.status}, upstream model=${state.last.body.model}`);
 
   console.log('2. Responses: reasoning is sent back after the tool result');
   const second = msg({ messages: [{ role: 'user', content: 'read a.txt' }, { role: 'assistant', content: [{ type: 'thinking', thinking: 'x', signature: sig }, { type: 'tool_use', id: 'call_1', name: 'Read', input: { file_path: 'a.txt' } }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: 'hello' }] }], tool_choice: { type: 'auto', disable_parallel_tool_use: true } });

@@ -605,7 +605,7 @@ function chatsText() {
 function resolveTarget(requested, light, sess) {
   const name = String(requested || '').replace(/\[[^\]]*\]$/, '').trim(), low = name.toLowerCase();
   let tier = tierOf(name), model = '', why = '';
-  const direct = cfg.aliases[low] || (isDirectName(name) ? name : '');
+  const direct = low === 'auto' ? '' : (cfg.aliases[low] || (isDirectName(name) ? name : ''));
   const o = sess && sess.ovr;   // set by "model <m> @N" for THIS chat only; other chats keep whatever their own Claude Code asks for
   if (!light && o) {
     if (direct === o.to) o.seenTo = true;

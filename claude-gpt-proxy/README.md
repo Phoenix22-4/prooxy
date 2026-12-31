@@ -39,6 +39,8 @@ On first start enter the provider URL, API key and model. Then run `claude-proxy
 
 - The proxy learns each model's size from the provider. If your provider does not say, add it: `"modelLimits": { "your-model": 128000 }` in `proxy.config.json`.
 - `compactMode` `local` (default) uses no provider tokens and keeps a factual record. `provider` gives a richer summary and costs tokens.
+- Claude Code model selection `auto` routes to the proxy's configured default model.
+- Local format translation, token counting, and local compaction do not call the provider. Actual model requests still use provider tokens/credits; this proxy cannot make Anthropic subscription models free or make another model think exactly like Claude.
 - Restart Claude Code after upgrading so it reads the new settings.
 
 ## Claude Code tools
