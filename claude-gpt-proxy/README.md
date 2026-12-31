@@ -8,26 +8,14 @@ If this project is useful, please [star it](https://github.com/Phoenix22-4/proox
 
 ## Install
 
-Windows (PowerShell):
-
-```powershell
-& ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/Phoenix22-4/prooxy/main/claude-gpt-proxy/install.ps1')))
-```
-
-Windows, macOS or Linux (npm):
+Windows, macOS, or Linux (PowerShell, Command Prompt, or terminal; Node.js 18+):
 
 ```sh
 npm install -g github:Phoenix22-4/prooxy
 claude-proxy start
 ```
 
-Both download from GitHub, so they give v6 only after v6 is pushed there. From an unzipped copy on Windows, double-click `install-commands.cmd`.
-
-macOS or Linux, one line (also installs Claude Code if missing):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/Phoenix22-4/prooxy/main/claude-gpt-proxy/install.sh | sh
-```
+This is the same install command on Windows, macOS, and Linux. On first start, enter your provider URL, API key, and model.
 
 There is no `pip` package: the proxy is a Node.js program. Update Claude Code itself with `claude update`, and the proxy with `claude-proxy update`.
 
