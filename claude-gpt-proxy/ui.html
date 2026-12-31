@@ -575,9 +575,15 @@ function renderConversation(state) {
   setText('context-chat', chat ? 'Last input · Chat #' + chat.n : '');
   $('context-progress').max = cp.window;
   $('context-progress').value = context?.input ?? 0;
+  const activeCompact = state.running.find((request) => request.compact);
+  const compactSize = (actual, estimated) => actual == null ? (estimated == null ? '—' : '~' + formatTokens(estimated)) : formatTokens(actual) + (estimated == null ? '' : ' (~' + formatTokens(estimated) + ' est.)');
+  const compactInput = activeCompact ? compactSize(null, activeCompact.est) : cp.last ? compactSize(cp.last.inputTokens, cp.last.inputEstimate) : '—';
+  const compactOutput = activeCompact ? 'In progress' : cp.last ? compactSize(cp.last.outputTokens, cp.last.outputEstimate) : '—';
   facts('compact-facts', [
     ['Default client cap', formatTokens(cp.window) + ' tokens'],
     ['Upstream context limit', formatTokens(cp.contextWindow) + ' tokens'],
+    ['Compaction input tokens', compactInput],
+    ['Summary output tokens', compactOutput],
     ['Summaries delivered', cp.completed + ' of ' + cp.requests + ' requested'],
   ]);
 

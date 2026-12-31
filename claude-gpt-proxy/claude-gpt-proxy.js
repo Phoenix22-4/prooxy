@@ -66,11 +66,11 @@ const aggregate = () => { const t = { reqs: 0, ok: 0, fail: 0, running: 0, waiti
 
 /* ================= hub settings and what the hub saved you ================= */
 const hubStats = { compaction: { local: 0, condensed: 0, passthrough: 0, fallback: 0, savedTokens: 0, last: '' }, saver: {}, adaptive: {}, failover: 0, rejected: 0 };
-let hubSet = { compaction: 'condensed', maxChars: 60000, proxyKey: '', maxBodyMb: 64, ...adaptive.settings({}) };
+let hubSet = { compaction: 'model', maxChars: 60000, proxyKey: '', maxBodyMb: 64, ...adaptive.settings({}) };
 function loadHubSettings() {
   const f = rawConf, c = f.compaction;
-  const mode = String((c && typeof c === 'object' ? c.mode : c) || process.env.PROXY_COMPACTION || 'condensed').toLowerCase();
-  hubSet = { compaction: ['condensed', 'local', 'model', 'off'].includes(mode) ? mode : 'condensed', maxChars: Math.max(8000, +(c && c.maxChars) || 60000), proxyKey: String(f.proxyKey || process.env.PROXY_KEY || ''), maxBodyMb: Math.max(1, +f.maxBodyMb || 64), ...adaptive.settings(f) };
+  const mode = String((c && typeof c === 'object' ? c.mode : c) || process.env.PROXY_COMPACTION || 'model').toLowerCase();
+  hubSet = { compaction: ['condensed', 'local', 'model', 'off'].includes(mode) ? mode : 'model', maxChars: Math.max(8000, +(c && c.maxChars) || 60000), proxyKey: String(f.proxyKey || process.env.PROXY_KEY || ''), maxBodyMb: Math.max(1, +f.maxBodyMb || 64), ...adaptive.settings(f) };
 }
 const readLimited = (req, mb) => new Promise((resolve, reject) => { const c = []; let n = 0; req.on('data', (x) => { n += x.length; if (n > mb * 1048576) { req.destroy(); return reject(Object.assign(new Error(`request is larger than ${mb} MB`), { status: 413 })); } c.push(x); }); req.on('end', () => resolve(Buffer.concat(c).toString('utf8'))); req.on('error', reject); });
 const authOk = (req) => { if (!hubSet.proxyKey) return true; const k = String(req.headers['x-api-key'] || (/^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || '')) || [])[1] || ''); return k === hubSet.proxyKey; };

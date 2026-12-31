@@ -24,7 +24,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 (async () => {
   await new Promise((r) => mock.listen(0, '127.0.0.1', r));
   const mport = mock.address().port, base = 31000 + Math.floor(Math.random() * 2000);
-  const live = { compaction: 'model', prices: { 'gpt-test': { in: 2, out: 10, cache: 0.1 }, 'gpt-test-full-rate': { in: 4, out: 20 } } };
+  const live = { prices: { 'gpt-test': { in: 2, out: 10, cache: 0.1 }, 'gpt-test-full-rate': { in: 4, out: 20 } } };
   const A = startProxy(base, mport, {}, live); await wait(900);
   const msg = (extra) => ({ model: 'gpt-test', max_tokens: 4000, stream: true, thinking: { type: 'enabled', budget_tokens: 8000 }, tools: [READ], messages: [{ role: 'user', content: 'read a.txt' }], ...extra });
 
@@ -177,10 +177,13 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   ] }));
   const summary = JSON.parse(r.text).content?.find((c) => c.type === 'text')?.text;
   const compact = JSON.parse((await get(base, '/api/state')).text).compaction;
+  const hubCompaction = JSON.parse((await get(base, '/api/state')).text).hub.compaction;
+  ok(hubCompaction.mode === 'model', 'missing compaction config defaults to v5.1-compatible native pass-through', hubCompaction.mode);
   ok(r.status === 200 && summary === summaryText && JSON.parse(r.text).content.length === 1
     && state.last.body.tool_choice === 'none' && state.last.body.reasoning?.effort === 'low' && !state.last.body.reasoning?.summary
-    && compact.requests === 1 && compact.completed === 1 && compact.last.completed,
-    'native compaction produces a text-only summary and updates the dashboard');
+    && compact.requests === 1 && compact.completed === 1 && compact.last.completed
+    && compact.last.inputEstimate > 0 && compact.last.outputEstimate > 0 && compact.last.outputTokens === 40,
+    'native compaction produces a text-only summary and reports input/output token counts to the dashboard');
   state.mode = { noTool: true };
   await post(base, '/v1/messages', msg({ messages: [
     { role: 'user', content: summary || '' },

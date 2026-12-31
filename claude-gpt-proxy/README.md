@@ -272,16 +272,18 @@ Not supported: Anthropic's **server-side** tools. The `WebSearch` tool of Claude
 Claude Code compacts when the conversation gets long (automatic) or when you type `/compact`. It sends the **whole history** plus a "write a summary" request. That is the most expensive request of a session, and the provider's cache cannot help it.
 
 ```powershell
-claude-proxy compaction condensed   # default
+claude-proxy compaction model       # default; v5.1-compatible native compaction
 claude-proxy compaction local
-claude-proxy compaction model
+claude-proxy compaction condensed
 ```
 
 | Mode | What happens | Tokens | Notes |
 |---|---|---|---|
-| `condensed` | the proxy turns the history into a short transcript (all your messages, one line per tool call, clipped tool results) and the model summarises that | about **80 to 90 percent fewer** | summary output is capped at 4,096 tokens; if the model fails or answers too little, the local summary is used, so compaction never fails |
+| `model` | Claude Code's native compaction request passes through to the provider, as in v5.1 | full history and provider usage | default; depends on the provider completing the summary request |
 | `local` | the proxy writes the summary itself from the transcript, no model call | **0** | keeps every user message, files touched, errors, the to-do list and the latest work; does **not** contain the model's private reasoning, so it re-reads files when needed |
-| `model` | Claude Code's own way: the whole history is sent | full price | tools cannot be called, effort is low, old reasoning is not sent |
+| `condensed` | the proxy turns the history into a short transcript and asks the model to summarise it | about **80 to 90 percent fewer** | summary output is capped at 4,096 tokens; if the model fails or answers too little, the local summary is used |
+
+The dashboard's Context & compaction panel shows the last compaction's input and summary output tokens. A `~` marks a local estimate; provider-reported counts are shown when available. `model` can still be interrupted by provider outages; choose `local` to remove the compaction provider call entirely.
 
 Also: tell Claude Code the real context size with `claude-proxy context <tokens>` (it sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` and the auto-compact window). If a provider refuses a request for size, the proxy answers `prompt is too long: <sent> tokens > <limit> maximum` with the provider's real numbers, which Claude Code understands, and it learns the limit.
 

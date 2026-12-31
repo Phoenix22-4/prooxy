@@ -1665,7 +1665,11 @@ async function handleMessages(req, res, body0) {
     if (beat) clearInterval(beat);
     S.active--; sess.run--; S.lastUse = Date.now(); REQ.delete(id);
     if (built.compact) {
-      const compact = { chat: sess.n, request: id, completed: !!st.summaryReady, at: new Date().toISOString() };
+      const compact = {
+        chat: sess.n, request: id, completed: !!st.summaryReady, at: new Date().toISOString(),
+        inputEstimate: st.est, inputTokens: st.usage?.in ?? null,
+        outputEstimate: estimatedOutputTokens(st.outputBytes), outputTokens: st.usage?.out ?? null,
+      };
       if (id >= (S.compaction.last?.request || 0)) S.compaction.last = compact;
       if (id >= (sess.lastCompact?.request || 0)) sess.lastCompact = compact;
       if (!st.summaryReady && st.outcome === 'OK') st.note = 'compaction summary incomplete';
