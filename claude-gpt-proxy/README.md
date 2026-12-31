@@ -279,7 +279,7 @@ claude-proxy compaction model
 
 | Mode | What happens | Tokens | Notes |
 |---|---|---|---|
-| `condensed` | the proxy turns the history into a short transcript (all your messages, one line per tool call, clipped tool results) and the model summarises that | about **80 to 90 percent fewer** | if the model fails or answers too little, the local summary is used, so compaction never fails |
+| `condensed` | the proxy turns the history into a short transcript (all your messages, one line per tool call, clipped tool results) and the model summarises that | about **80 to 90 percent fewer** | summary output is capped at 4,096 tokens; if the model fails or answers too little, the local summary is used, so compaction never fails |
 | `local` | the proxy writes the summary itself from the transcript, no model call | **0** | keeps every user message, files touched, errors, the to-do list and the latest work; does **not** contain the model's private reasoning, so it re-reads files when needed |
 | `model` | Claude Code's own way: the whole history is sent | full price | tools cannot be called, effort is low, old reasoning is not sent |
 

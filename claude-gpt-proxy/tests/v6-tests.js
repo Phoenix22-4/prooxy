@@ -79,6 +79,7 @@ const msg = (model, extra) => ({ model, max_tokens: 1000, stream: true, messages
   A.state.mode = { noTool: true, replyText: 'The user wants a login page and a fix in auth.js. '.repeat(8) };
   r = await req(port, 'POST', '/v1/messages', compactReq());
   const sent = A.state.last.body, sentChars = JSON.stringify(sent.input).length;
+  ok(sent.max_output_tokens === 4096, 'condensed summary output is capped at 4096 tokens', String(sent.max_output_tokens));
   ok(/<conversation_transcript>/.test(JSON.stringify(sent.input)) && sentChars < origChars / 4, `condensed: the provider got a short transcript (${sentChars} chars instead of ${origChars})`, sentChars);
   ok(/<summary>/.test(textOf(r.text)) && /login page/.test(textOf(r.text)), 'condensed: Claude Code receives the summary in <summary> form');
   A.state.mode = { noTool: true, replyText: 'ok' };

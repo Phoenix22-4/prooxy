@@ -10,6 +10,7 @@
  *   model      untouched: the full history goes to the model (Claude Code's own behaviour).
  */
 const MARK_RE = /CRITICAL:\s*Respond with TEXT ONLY|Your task is to create a detailed summary of (?:the |this )?(?:conversation so far|RECENT portion|conversation)|tasked with summarizing conversations/i;
+const MAX_SUMMARY_TOKENS = 4096;
 
 const clip = (s, n) => { s = String(s == null ? '' : s); return s.length <= n ? s : s.slice(0, n).replace(/\s+\S*$/, '') + '…'; };
 const oneLine = (s, n) => clip(String(s || '').replace(/\s+/g, ' ').trim(), n);
@@ -102,6 +103,7 @@ function transcript(body, maxChars = 60000) {
 function condensedBody(body, maxChars) {
   const t = transcript(body, maxChars);
   const nb = { ...body };
+  nb.max_tokens = Math.min(Number.isSafeInteger(body.max_tokens) && body.max_tokens > 0 ? body.max_tokens : MAX_SUMMARY_TOKENS, MAX_SUMMARY_TOKENS);
   nb.messages = [{ role: 'user', content: [{ type: 'text', text: `The conversation so far is given below as a condensed transcript (every user message is complete; tool calls are one line each; long tool results are clipped).\n\n<conversation_transcript>\n${t.text}\n</conversation_transcript>\n\n${t.prompt}` }] }];
   delete nb.tools; delete nb.tool_choice; nb.thinking = { type: 'disabled' }; delete nb.output_config; delete nb.context_management;
   return { body: nb, stats: t };
