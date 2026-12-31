@@ -94,15 +94,18 @@ function defaultContextCap(settings, file, model) {
   // Claude Code uses the hard context cap to invoke its own recovery before sending a large request.
   return String(contextLimits(file).autoCompactWindow);
 }
+function compactWindowFor(file, model) {
+  const known = readJson(path.join(path.dirname(CFG_FILE), 'model-limits.json'))[model]?.window;
+  const limit = contextLimits(file).autoCompactWindow;
+  return Math.max(100000, known ? Math.min(limit, Math.floor(known * 0.85)) : limit);
+}
 // Claude Code gives Claude model names their full (1M) window even behind a proxy, so it needs to be told when to compact.
 // 100,000 is the smallest window Claude Code accepts; smaller models are covered by the proxy's "prompt is too long" reply.
 function addCompactWindow(settings, file, model) {
   settings.env = settings.env || {};
   if (settings.autoCompactWindow !== undefined || settings.modelSettings?.[model]?.autoCompactWindow !== undefined) return false;
   if (settings.env[COMPACT_WINDOW_ENV] !== undefined || process.env[COMPACT_WINDOW_ENV] !== undefined) return false;
-  const known = readJson(path.join(path.dirname(CFG_FILE), 'model-limits.json'))[model]?.window;
-  const limit = contextLimits(file).autoCompactWindow;
-  settings.env[COMPACT_WINDOW_ENV] = String(Math.max(100000, known ? Math.min(limit, Math.floor(known * 0.85)) : limit));
+  settings.env[COMPACT_WINDOW_ENV] = String(compactWindowFor(file, model));
   return true;
 }
 function applySettings(o) {   // o = { model, url, full, dry }
@@ -148,12 +151,18 @@ function applySettings(o) {   // o = { model, url, full, dry }
 }
 
 function syncCompactWindow() {
-  const { file, model } = effective();
+  const { file, model: configuredModel } = effective();
   if (file.syncSettings === false || process.env.PROXY_SYNC_SETTINGS === '0') return;
   const settings = readJson(SETTINGS);
   if (settings.env?.ANTHROPIC_BASE_URL !== URL_LOCAL) return;
-  const cap = defaultContextCap(settings, file, settings.model || model);
-  const added = addCompactWindow(settings, file, settings.model || model);
+  const model = settings.model || configuredModel;
+  const configuredWindow = Number(settings.env[COMPACT_WINDOW_ENV]);
+  const proxyWindow = compactWindowFor(file, model);
+  if (Number.isFinite(configuredWindow) && configuredWindow > proxyWindow) {
+    say(`WARNING: Claude Code's saved auto-compact window is ${configuredWindow} tokens, above the proxy target of ${proxyWindow}. It takes precedence; lower ${COMPACT_WINDOW_ENV} in ${SETTINGS} and restart Claude Code to compact sooner.`);
+  }
+  const cap = defaultContextCap(settings, file, model);
+  const added = addCompactWindow(settings, file, model);
   if (cap === undefined && !added) return;
   if (cap !== undefined) settings.env[CONTEXT_CAP_ENV] = cap;
   const pending = `${SETTINGS}.proxy-${process.pid}.tmp`;

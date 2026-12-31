@@ -318,6 +318,19 @@ cp.spawnSync = (file, args, options) => {
   ok(/Proxy is up/.test(c.out) && firstSettings.model === 'deepseek-test' && JSON.parse((await get(cliPort, '/health')).text).model === 'deepseek-test', 'first start configures Claude Code and starts the server');
   ok(firstSettings.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS === (windows ? '65536' : '120000'), 'setup caps the client context within the configured window');
   if (windows) ok(setup.contextWindow === 65536 && fs.readFileSync(legacyPath, 'utf8') === legacy && c.out.includes(configPath), 'Windows start saves under LocalAppData and preserves existing options');
+  const compactWindow = firstSettings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+  firstSettings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(Number(compactWindow) + 1000);
+  fs.writeFileSync(settingsPath, JSON.stringify(firstSettings));
+  const oldSyncSetting = cenv.PROXY_SYNC_SETTINGS;
+  cenv.PROXY_SYNC_SETTINGS = '1';
+  c = await runCli(['start', '--no-prompt']);
+  cenv.PROXY_SYNC_SETTINGS = oldSyncSetting;
+  const preservedSettings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+  ok(/WARNING: Claude Code's saved auto-compact window/.test(c.out)
+    && preservedSettings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW === firstSettings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW,
+  'start warns when an existing auto-compact override exceeds the proxy target without overwriting it', c.out);
+  firstSettings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = compactWindow;
+  fs.writeFileSync(settingsPath, JSON.stringify(firstSettings));
   await cli('stop');
   c = await runCli(['setup'], `${providerUrl}\r\ntest-other-token\r\ngpt-test\r\n`);
   ok(c.code === 1 && /Input ended/.test(c.out) && fs.existsSync(configPath) && fs.readFileSync(configPath, 'utf8') === savedSetup, 'setup with missing confirmation leaves the saved configuration intact');
