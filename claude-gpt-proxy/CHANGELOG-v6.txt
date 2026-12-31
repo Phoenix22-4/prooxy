@@ -1,0 +1,23 @@
+v6.0 - what is new (plain words)
+
+1. Compaction was not happening when it should
+   Cause: Claude Code assumes a 1M window for Claude model names, even through a proxy, while your provider holds less.
+   Now: the proxy sets CLAUDE_CODE_AUTO_COMPACT_WINDOW, reads each model's real size from the provider, and answers
+   "prompt is too long" with the numbers so Claude Code compacts.
+2. /compact costs no tokens by default. The proxy writes the summary from the transcript (requests, files, commands,
+   errors, last replies). It is less clever than a model summary. To use your model instead: claude-proxy compact provider
+3. Providers that only have /chat/completions now work (a plain 404 on /responses switches over).
+4. opus / fable no longer go to a hard-coded "gpt-6-astra"; they use your model unless you choose another.
+5. Token counts are estimated when the provider sends none.
+6. Up to 12 requests at once by default (was 6).
+7. New commands: update, version, context, compact. uninstall now also removes the proxy from Claude Code's settings
+   (--purge also deletes keys and logs). Install with npm on any system.
+8. behavior.md: rules for parallel tools, skills and honest tool results.
+9. Several providers at once: claude-proxy provider add <name> <url> <model> --token <key>, then /model <name>/<model>.
+   Each provider runs in its own engine behind one address (hub.js), so one cannot stall another.
+10. Dashboard: new panel with providers and model context sizes.
+11. Tool calls appear one at a time, as each is ready, instead of all together at the end.
+12. A large output repeated word for word (same file read twice) is sent once.
+13. WebSearch now says it is unavailable (0 tokens) instead of letting the model guess.
+14. The old "gpt-6-astra" line is removed from your config at start; claude-astra.cmd is gone.
+15. install.sh for macOS and Linux.

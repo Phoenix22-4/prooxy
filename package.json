@@ -1,0 +1,8 @@
+{
+  "name": "claude-gpt-proxy",
+  "version": "6.0.0",
+  "description": "Use Claude Code with any OpenAI-compatible provider",
+  "bin": { "claude-proxy": "claude-gpt-proxy/cli.js", "cproxy": "claude-gpt-proxy/cli.js" },
+  "files": ["claude-gpt-proxy/"],
+  "engines": { "node": ">=18" }
+}

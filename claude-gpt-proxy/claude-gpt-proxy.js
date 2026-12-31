@@ -30,8 +30,9 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { configFile: CONFIG_FILE, configFileToRead, dataFile, logDir: LOGDIR, contextLimits } = require('./proxy-paths');
+const ctxlib = require('./context');
 
-const VERSION = '5.3';
+const VERSION = '6.0';
 const REV = 1;
 const PORT = parseInt(process.env.PROXY_PORT || '8787', 10);
 const HOST = process.env.PROXY_HOST || '127.0.0.1';
@@ -122,7 +123,7 @@ function loadConfig() {
   }
   c.verbosity = String(pick('verbosity', 'PROXY_VERBOSITY') || 'auto').toLowerCase();   // auto = each tier's own verbosity
   const al = f.aliases || {};   // sol = your main model (ANTHROPIC_MODEL), astra = the stronger model for the opus / fable slots
-  c.aliases = { sol: String(al.sol || env('PROXY_ALIAS_SOL') || c.model), astra: String(al.astra || env('PROXY_ALIAS_ASTRA') || 'gpt-6-astra') };
+  c.aliases = { sol: String(al.sol || env('PROXY_ALIAS_SOL') || c.model), astra: String(al.astra || env('PROXY_ALIAS_ASTRA') || c.model) };
   c.slots = { haiku: 'sol', sonnet: 'sol', opus: 'astra', fable: 'astra', ...(f.slots || {}) };
   // rev 4: prompt caching + cost tracking. promptCacheKey keeps every chat on the provider's same cache; prices are USD per 1M tokens, cache = share of the input price paid for a cached token
   c.cacheKey = !/^(0|false|no|off)$/i.test(String(f.promptCacheKey !== undefined ? f.promptCacheKey : (env('PROXY_PROMPT_CACHE_KEY') || 'on')));
@@ -140,7 +141,7 @@ function loadConfig() {
       c.prices[model] = { in: input, out: output, cache: Number.isFinite(cache) && cache >= 0 ? cache : null };
     }
   }
-  c.maxConcurrency = Math.max(c.concurrency, num(pick('maxConcurrency', 'PROXY_MAX_CONCURRENCY'), 0) || c.concurrency * 2);   // hard cap: every chat may always run one request, up to this many in total
+  c.maxConcurrency = Math.max(c.concurrency, num(pick('maxConcurrency', 'PROXY_MAX_CONCURRENCY'), 0) || c.concurrency * 4);   // hard cap: every chat may always run one request, up to this many in total
   c.syncSettings = f.syncSettings !== false && env('PROXY_SYNC_SETTINGS') !== '0';
   c.settingsPath = String(f.settingsPath || env('PROXY_SETTINGS_PATH') || '');
   c.maxToolResultChars = num(pick('maxToolResultChars', 'PROXY_MAX_TOOL_RESULT_CHARS'), 80000);
@@ -159,6 +160,9 @@ function loadConfig() {
   c.ui = flag(f.ui !== undefined ? f.ui : env('PROXY_UI'), true);              // web dashboard at /ui
   c.openUi = flag(f.openUi !== undefined ? f.openUi : env('PROXY_OPEN_UI'), true);   // open it in the browser when the proxy starts
   c.extraBody = (Array.isArray(f.extraBody) ? f.extraBody : []).filter((x) => x && x.match && x.body && typeof x.body === 'object');   // per-model extra request fields, like LiteLLM extra_body
+  // v6: compaction. local = the proxy writes the summary itself (0 provider tokens); provider = your model writes it (richer, costs tokens)
+  c.compactMode = String(pick('compactMode', 'PROXY_COMPACT_MODE') || 'local').toLowerCase() === 'provider' ? 'provider' : 'local';
+  c.modelLimits = f.modelLimits && typeof f.modelLimits === 'object' ? f.modelLimits : {};   // optional {"model": contextTokens}
   c.models = Array.from(new Set([c.model, c.aliases.astra, ...c.fallbackModels, ...(Array.isArray(list) ? list : String(list).split(',')).map((x) => String(x).trim()).filter(Boolean)]));
   c.chatUrl = (() => {
     const u = new URL(c.baseUrl);
@@ -192,6 +196,8 @@ function resetLearned() {
   S.noInc = new Set(); S.noEcho = false; S.noChatEcho = false; S.echoFails = 0; S.chatEchoFails = 0; S.noParallel = false; S.noChatEffortTools = new Set();
 }
 resetLearned();
+const LIMITS = ctxlib.createLimits(dataFile('model-limits.json'), cfg.modelLimits);
+const windowOf = (model) => LIMITS.get(model)?.window || cfg.contextWindow;
 const upstreamStreaming = () => (cfg.stream === 'on' ? true : cfg.stream === 'off' ? false : !S.fallback);
 
 /* ================= connections (own keep-alive pools, resettable) ================= */
@@ -730,9 +736,10 @@ function modelCommand(rest) {
   return `Chat #${target.n}${target.cwd ? ' (' + target.cwd + ')' : ''} now runs ${id}. The other chats and the default in settings.json are NOT changed. That chat's Claude Code still shows its old model name - use /model inside that chat to change the label.`;
 }
 
-function buildRequest(body, sess, counting = false) {
+function buildRequest(original, sess, counting = false) {
+  const body = ctxlib.dropRepeats(original);
   const last = body.messages?.at(-1);
-  const compact = last?.role === 'user' && /Your task is to create a detailed summary of the conversation so far/i.test(textOf(last.content));
+  const compact = last?.role === 'user' && ctxlib.isCompactPrompt(textOf(last.content));
   const tools = (body.tools || []).filter((t) => t && t.name && t.input_schema);
   const light = !compact && !tools.length && (body.max_tokens || 0) > 0 && (body.max_tokens || 0) <= 2048;
   const tgt = resolveTarget(body.model, light, counting && sess ? { ...sess, ovr: sess.ovr && { ...sess.ovr } } : sess), tier = tgt.tier, tcfg = cfg.tiers[tier] || {};
@@ -1058,9 +1065,14 @@ async function callUpstream(built, ctx) {
 
     if (code === 400 && streaming && cfg.stream === 'auto' && /stream/i.test(msg) && /not (?:supported|allowed|available)|unsupported/i.test(msg) && !/rate|context|token/i.test(msg)) { S.fallback = true; S.fbSince = Date.now(); S.okSince = 0; warn('provider refuses streaming - using single replies'); continue; }
     if (code === 413 || ((code === 400 || code === 422) && CONTEXT_RE.test(text))) {
-      return { error: { status: 400, message: contextError(msg) } };
+      const w = ctxlib.windowFromError(msg);
+      if (w && LIMITS.learn(payload.model, w, 'provider error')) info(`learned: ${payload.model} holds ${w} tokens`);
+      const said = w && !/^prompt is too long/i.test(msg) ? `${Math.max(st.est, w + 1)} tokens > ${w} maximum (provider: ${msg})` : msg;
+      return { error: { status: 400, message: contextError(said) } };
     }
     if (code === 400 && (payload.text || payload.response_format) && /text\.format|response_format|json_schema|structured/i.test(msg)) { delete built.resp.text; delete built.chat.response_format; continue; }
+    // v6: most OpenAI-compatible providers only have /chat/completions and answer 404/405 to /responses without saying why
+    if (mode === 'responses' && cfg.api === 'auto' && (code === 404 || code === 405 || code === 501) && !MODEL_ERR_RE.test(msg)) { S.apiMode = 'chat'; info('provider has no /responses endpoint - using /chat/completions'); continue; }
     if ((code === 400 || code === 404) && cfg.api === 'auto') {
       if (mode === 'chat' && /\/v1\/responses|responses api/i.test(msg)) { S.apiMode = 'responses'; info('provider needs the Responses API - switched to /v1/responses'); continue; }
       if (mode === 'responses' && /\/v1\/chat\/completions|chat completions/i.test(msg) && /instead|not support|请改用|不支持/i.test(msg)) { S.apiMode = 'chat'; info('provider needs Chat Completions - switched'); continue; }
@@ -1122,6 +1134,8 @@ async function callUpstream(built, ctx) {
 const repairJson = (s) => { let out = '', stack = [], str = false, esc = false; for (const ch of s) { out += ch; if (str) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') str = false; continue; } if (ch === '"') str = true; else if (ch === '{') stack.push('}'); else if (ch === '[') stack.push(']'); else if ((ch === '}' || ch === ']') && stack.length) stack.pop(); } if (str) out += '"'; return out.replace(/[,:\s]+$/, '') + stack.reverse().join(''); };
 const parseArgs = (s, repair) => { if (!s || !String(s).trim()) return {}; try { const v = JSON.parse(s); return v && typeof v === 'object' ? v : {}; } catch (_) { if (repair) { try { const v = JSON.parse(repairJson(String(s))); if (v && typeof v === 'object') return v; } catch (__) { /* give up */ } } return null; } };
 const sse = (res, event, data) => {
+  const d = data.delta;
+  if (event === 'content_block_delta' && d) res.__outChars = (res.__outChars || 0) + (d.text || d.thinking || d.partial_json || '').length;
   if (!res.headersSent && res.__model !== undefined) {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
   }
@@ -1157,6 +1171,9 @@ function anthropicUsage(usage, estimatedInput = 0, opening = false) {
   if (!opening && usage?.reasoning != null) result.output_tokens_details = { thinking_tokens: usage.reasoning };
   return result;
 }
+
+// Some providers send no usage. Claude Code needs a number to track context, so estimate it from what was sent.
+function withOutput(u, usage, chars) { if (usage?.out == null) u.output_tokens = Math.ceil((chars || 0) / 4); return u; }
 
 /* common emitter used by both stream converters */
 function emitter(res, model, rev, up) {
@@ -1258,8 +1275,36 @@ function emitter(res, model, rev, up) {
     }
     return vis + x;
   };
+  const sentCalls = new Set();
+  let toolsSent = 0, reasoningFirst = false;
+  const emitCall = (c, truncated) => {
+    c.done = true;
+    if (!c.name) return;
+    const fc = finalizeCall(c.name, c.args, rev, truncated, false), dupKey = fc.name + '\u0000' + JSON.stringify(fc.input);
+    if (sentCalls.has(dupKey)) return;   // the model wrote the very same call twice in one turn
+    sentCalls.add(dupKey);
+    closeThink(fc.progress); closeText();
+    anyVisible = true; res.__emitted = true; res.__content = true; toolsSent++; idx++;
+    T('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'tool_use', id: c.id || genId('toolu_'), name: fc.name, input: {} } });
+    T('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'input_json_delta', partial_json: JSON.stringify(fc.input) } });
+    T('content_block_stop', { type: 'content_block_stop', index: idx });
+  };
+  // A newer call has started, so earlier ones with complete arguments are shown now instead of all together at the end.
+  // ready = the provider said this call is finished. Without that, a non-empty JSON object is proof enough; "{}" is not (it may be a placeholder).
+  const flushReady = (ready, newer) => {
+    if (stops.length || rev.compact) return;
+    if (reasoningFirst && !toolsSent && !rItems.length && canEchoR(model)) return;   // its reasoning record must go in front of the first tool
+    for (const [key, c] of calls) {
+      if (c.done) continue;
+      let v; try { v = JSON.parse(c.args); } catch (_) { break; }   // keep the model's order
+      if (ready !== undefined ? key !== ready : !(newer || Object.keys(v || {}).length)) break;
+      emitCall(c, false);
+    }
+  };
   const e = {
     get got() { return got; },
+    flush(ready) { flushReady(ready); },
+    holdForReasoning() { reasoningFirst = true; },
     think(t) { addThink(t); },
     reasoningItem(it) {
       if (rev.compact || !it?.encrypted_content || !canEchoR(model)) return;
@@ -1268,35 +1313,20 @@ function emitter(res, model, rev, up) {
       seenReasoning.add(key);
       rItems.push({ id: it.id, encrypted_content: it.encrypted_content });
     },
-    call(key) { let c = calls.get(key); if (!c) { c = { id: '', name: '', args: '' }; calls.set(key, c); } got = true; return c; },
+    call(key) { let c = calls.get(key); if (!c) { flushReady(undefined, true); c = { id: '', name: '', args: '' }; calls.set(key, c); } got = true; return c; },
     text(t) { if (!t || ended) return; const v = inline(t); if (v) textOut(v); },
     finish(stopReason, usage, truncated) {
       res.__usage = usage;
       res.__startUsage = usage;
       if (itBuf) { const r = itBuf; itBuf = ''; if (itState === 'in') addThink(r); else textOut(r); }
       if (stops.length && hold && !stopHit) { const r = hold; hold = ''; send(r); }
-      // Finish parsing the whole batch before dispatch so the note can precede every tool.
-      const finishedCalls = [], seenCalls = new Set();
-      if (!stopHit && !rev.compact) for (const key of [...calls.keys()].sort((a, b) => a - b)) {
-        const c = calls.get(key);
-        if (!c.name) continue;
-        const fc = finalizeCall(c.name, c.args, rev, truncated, false), dupKey = fc.name + '\u0000' + JSON.stringify(fc.input);
-        if (seenCalls.has(dupKey)) continue;   // the model wrote the very same call twice in one turn
-        seenCalls.add(dupKey);
-        finishedCalls.push({ ...fc, id: c.id || genId('toolu_') });
-      }
-      const sawTool = finishedCalls.length > 0;
-      closeThink(finishedCalls.find((c) => c.progress)?.progress);
+      if (!stopHit && !rev.compact) for (const key of [...calls.keys()].sort((x, y) => x - y)) { const c = calls.get(key); if (!c.done) emitCall(c, truncated); }
+      const sawTool = toolsSent > 0;
+      closeThink();
       closeText();
-      for (const fc of finishedCalls) {
-        anyVisible = true; idx++;
-        T('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'tool_use', id: fc.id, name: fc.name, input: {} } });
-        T('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'input_json_delta', partial_json: JSON.stringify(fc.input) } });
-        T('content_block_stop', { type: 'content_block_stop', index: idx });
-      }
       if (!anyVisible) { idx++; T('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'text', text: '' } }); T('content_block_stop', { type: 'content_block_stop', index: idx }); }
       const reason = stopHit ? 'stop_sequence' : sawTool ? 'tool_use' : stopReason;
-      T('message_delta', { type: 'message_delta', delta: { stop_reason: reason, stop_sequence: stopHit || null }, usage: anthropicUsage(usage, res.__estimate) });
+      T('message_delta', { type: 'message_delta', delta: { stop_reason: reason, stop_sequence: stopHit || null }, usage: withOutput(anthropicUsage(usage, res.__estimate), usage, res.__outChars) });
       T('message_stop', { type: 'message_stop' });
       res.end();
       return reason;
@@ -1333,6 +1363,7 @@ async function streamChat(up, res, model, rev) {
         if (tc.id) c.id = tc.id;
         if (tc.function) { if (tc.function.name) c.name += tc.function.name; if (tc.function.arguments) c.args += tc.function.arguments; }
       }
+      if (d.tool_calls) em.flush();
       if (ch.finish_reason) finish = ch.finish_reason;
     });
   } catch (e) { throw streamError(up, e); }
@@ -1344,6 +1375,7 @@ const reasoningExhausted = () => Object.assign(new Error('Provider returned an e
 
 async function streamResponses(up, res, model, rev) {
   const em = emitter(res, model, rev, up);
+  em.holdForReasoning();
   const summaries = new Map(), texts = new Map();
   let usage = null, status = null, finalResponse = null;
   // Some gateways send only completed parts. A completed part repeats any earlier deltas.
@@ -1394,8 +1426,8 @@ async function streamResponses(up, res, model, rev) {
           if (j.item?.type === 'function_call') call(oi, j.item);
           break;
         case 'response.function_call_arguments.delta': em.call(oi).args += j.delta || ''; break;
-        case 'response.function_call_arguments.done': if (typeof j.arguments === 'string') em.call(oi).args = j.arguments; break;
-        case 'response.output_item.done': item(j.item, oi); break;
+        case 'response.function_call_arguments.done': if (typeof j.arguments === 'string') { em.call(oi).args = j.arguments; em.flush(oi); } break;
+        case 'response.output_item.done': item(j.item, oi); if (j.item?.type === 'function_call') em.flush(oi); break;
         case 'response.completed': case 'response.incomplete':
           finalResponse = j.response;
           status = finalResponse?.status || (j.type === 'response.incomplete' ? 'incomplete' : 'completed');
@@ -1531,16 +1563,56 @@ function logResult(st) {
   logL(out, `${('#' + st.id).padEnd(4)} ${st.model}${st.compact ? '  compact' : ''}  msgs=${st.msgs} tools=${st.tools} input=${input} tok${output}  ${secs.padStart(7)}${st.cacheTxt ? '  ' + st.cacheTxt : ''}${extra.length ? '  ' + extra.join(', ') : ''}`);
 }
 
+/** Answers Claude Code's summary request from the transcript: no provider call, no tokens. */
+function localCompact(res, body, built, sess, wantsStream) {
+  const id = ++S.seq, text = ctxlib.localSummary(body);
+  const msg = { id: genId('msg_'), type: 'message', role: 'assistant', model: built.model, content: [{ type: 'text', text }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: Math.ceil(text.length / 4) } };
+  S.reqs++; S.ok++; S.compaction.requests++; S.compaction.completed++;
+  S.compaction.last = sess.lastCompact = { chat: sess.n, request: id, completed: true, local: true, at: new Date().toISOString() };
+  sess.context = null;
+  logL('OK', `#${id} compact done by the proxy itself (0 provider tokens, ~${fmtK(msg.usage.output_tokens)} token summary)`);
+  return wantsStream ? emitMessage(res, msg) : sendJson(res, 200, msg);
+}
+/** Claude Code's WebSearch runs on Anthropic's servers. Say so at once instead of letting a model invent results. */
+function noWebSearch(res, built, wantsStream) {
+  const text = 'Web search is not available through this proxy, so nothing was searched. Ask the user for a link and use WebFetch, or use an MCP search tool if one is offered.';
+  const msg = { id: genId('msg_'), type: 'message', role: 'assistant', model: built.model, content: [{ type: 'text', text }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 40 } };
+  S.reqs++; S.ok++;
+  return wantsStream ? emitMessage(res, msg) : sendJson(res, 200, msg);
+}
+function contextText() {
+  const all = Object.entries(LIMITS.all());
+  return [
+    `Compaction: ${cfg.compactMode === 'local' ? 'local (the proxy writes the summary, 0 tokens)' : 'provider (your model writes the summary)'}. Change: compact local | provider`,
+    `Claude Code auto-compact window (default): ${cfg.autoCompactWindow} tokens. Assumed model window when unknown: ${cfg.contextWindow}.`,
+    all.length ? 'Context windows learned from your provider and config:' : 'No model window learned yet (the provider has not said).',
+    ...all.map(([m, v]) => `  ${m.padEnd(34)} ${String(v.window).padStart(9)}  from ${v.source}`),
+    ...[...SESS.values()].filter((x) => x.context).map((x) => `  chat #${x.n}: last input ${x.context.input} tokens${x.context.reported ? '' : ' (estimate)'}`),
+  ].join('\n');
+}
 const MODEL_ERR_RE = /model[^.]{0,60}(not found|does not exist|doesn't exist|unknown|invalid|unsupported|not supported|not available|unavailable|no access|not allowed)|(unknown|invalid|unsupported|no such|unrecognized)\s+model|no available (channel|provider)/i;
 async function handleMessages(req, res) {
   const body = JSON.parse((await readBody(req)) || '{}');
-  const sess = sessionOf(req, body), built = buildRequest(body, sess), wantsStream = !!body.stream;
+  const sess = sessionOf(req, body), wantsStream = !!body.stream;
+  let built = buildRequest(body, sess);
   if ((body.max_tokens || 0) <= 1 && !(body.tools || []).length && (body.messages || []).length === 1 && textOf(body.messages[0].content).trim().toLowerCase() === 'quota') {   // Claude Code's start-up probe: answered here, no provider call
     const q = { id: genId('msg_'), type: 'message', role: 'assistant', model: built.model, content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } };
     S.reqs++; S.ok++; return wantsStream ? emitMessage(res, q) : sendJson(res, 200, q);
   }
+  const offered = body.tools || [];
+  if (offered.length && offered.every((t) => /^web_search/.test(t?.type || ''))) return noWebSearch(res, built, wantsStream);
+  if (built.compact && cfg.compactMode === 'local') return localCompact(res, body, built, sess, wantsStream);
+  const known = LIMITS.get(built.model);
+  if (built.compact && known && estimateInput(built, sess).tokens > known.window * 0.9) {   // make the summary request fit
+    for (const keep of [4000, 1200, 300]) { built = buildRequest(ctxlib.shrinkToolResults(body, keep), sess); if (estimateInput(built, sess).tokens <= known.window * 0.9) break; }
+  }
   const id = ++S.seq, t0 = Date.now();
   const estimate = estimateInput(built, sess), est = estimate.tokens;
+  if (!built.compact && !built.light && known && est > known.window * 1.15) {   // certain to be refused: say so without paying for it
+    S.reqs++; S.fail++; S.lastError = `${stamp()} #${id} too long for ${built.model}`;
+    warn(`#${id} ~${fmtK(est)} tokens is over ${built.model}'s ${fmtK(known.window)} window - asking Claude Code to compact (nothing sent to the provider)`);
+    return sendError(res, 400, `prompt is too long: ${est} tokens > ${known.window} maximum`);
+  }
   const heavy = cfg.heavyTokens > 0 && est > cfg.heavyTokens;   // optional ("heavy <tokens>"), off by default
   S.reqs++;
   if (built.compact) S.compaction.requests++;
@@ -1706,7 +1778,7 @@ function tick() {
 setInterval(tick, 1000).unref();
 
 /* ================= live commands (proxy window or http://127.0.0.1:8787/admin/<command>) ================= */
-const CMDS = ['help', 'status', 'doctor', 'verbosity', 'rpm', 'thinking', 'behavior', 'requests', 'chats', 'cancel', 'logs', 'clear', 'live', 'refresh', 'stream', 'api', 'effort', 'model', 'progress', 'silence', 'heavy', 'cost', 'cache', 'debug', 'models', 'quit'];
+const CMDS = ['help', 'status', 'doctor', 'verbosity', 'rpm', 'thinking', 'behavior', 'requests', 'chats', 'cancel', 'logs', 'clear', 'live', 'refresh', 'stream', 'api', 'effort', 'model', 'progress', 'silence', 'heavy', 'cost', 'cache', 'debug', 'models', 'context', 'compact', 'quit'];
 const lev = (a, b) => {
   const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
   for (let j = 1; j <= b.length; j++) d[0][j] = j;
@@ -1733,6 +1805,8 @@ const HELP = [
   '  heavy <tokens>|off   make requests above this size run one at a time (off by default)',
   '  cost [reset]         estimated spend per model and per chat, cache hit rate, cache misses and what they cost (also in logs\\usage.csv)',
   '  cache                prompt-cache key status and the last cache verdict of every chat',
+  '  context              model context windows the proxy knows, and each chat\'s size',
+  '  compact local|provider   who writes the /compact summary (local = 0 tokens)',
   '  quit                 stop the proxy',
   '"help" only prints this text - nothing is paused. Type  clear  to get back to a clean live log.',
   'Log: one line per finished request (OK / FAIL / ABORT / CANCEL), WAIT = one summary line for slow ones, INFO / WARN = events.',
@@ -1778,7 +1852,7 @@ function banner() {
 }
 function refresh(hard) {
   let reloaded = 'settings reloaded';
-  try { cfg = loadConfig(); } catch (e) { reloaded = `settings NOT reloaded (${e.message}) - kept the previous ones`; }
+  try { cfg = loadConfig(); LIMITS.setManual(cfg.modelLimits); } catch (e) { reloaded = `settings NOT reloaded (${e.message}) - kept the previous ones`; }
   resetLearned(); recycleAgents(!!hard);
   return `Refreshed: connections reset, learned limits cleared, ${reloaded}${hard ? ', running requests cut' : ''}.\n` + statusText();
 }
@@ -1840,6 +1914,8 @@ function command(line) {
       if (!['auto', 'client', 'low', 'medium', 'high', 'off'].includes(a)) return `effort is ${cfg.effort} (cap ${cfg.maxEffort}). Use: effort auto | client | low | medium | high | off`;
       cfg.effort = a; S.noReasoning.clear(); S.noEffort.clear(); S.badSummary.clear(); S.noVerbosity = false; return `Reasoning effort: ${a}`;
     case 'models': return modelsText();
+    case 'context': return contextText();
+    case 'compact': if (!['local', 'provider'].includes(a)) return `compaction is ${cfg.compactMode}. Use: compact local | provider`; cfg.compactMode = a; return `Compaction: ${a} (until restart; set "compactMode" in proxy.config.json to keep it)`;
     case 'model': return modelCommand(rest);
     case 'progress': return setNum('Progress lines every (s)', a, 'progressSec', 'Use: progress <seconds> | off');
     case 'silence': return setNum('Silence limit (s)', a, 'silenceSec', 'Use: silence <seconds> | off');
@@ -1881,7 +1957,7 @@ async function providerModels(force) {
   MODELS.t = Date.now(); MODELS.ids = []; MODELS.err = '';
   if (r.error) MODELS.err = r.error;
   else if (r.status !== 200) MODELS.err = `HTTP ${r.status} from ${modelsUrl()}`;
-  else { const a = Array.isArray(r.json) ? r.json : (r.json && (r.json.data || r.json.models)) || []; MODELS.ids = a.map((x) => (typeof x === 'string' ? x : x && (x.id || x.name || x.model))).filter((x) => typeof x === 'string' && x).sort(); if (!MODELS.ids.length) MODELS.err = 'the provider returned an empty list'; }
+  else { const a = Array.isArray(r.json) ? r.json : (r.json && (r.json.data || r.json.models)) || []; for (const x of a) { const w = ctxlib.windowFromEntry(x), name = x && (x.id || x.name || x.model); if (w && name) LIMITS.learn(name, w, 'provider model list'); } MODELS.ids = a.map((x) => (typeof x === 'string' ? x : x && (x.id || x.name || x.model))).filter((x) => typeof x === 'string' && x).sort(); if (!MODELS.ids.length) MODELS.err = 'the provider returned an empty list'; }
   return MODELS;
 }
 const suggestModels = (want, ids) => ids.map((id) => ({ id, d: lev(String(want).toLowerCase(), id.toLowerCase()) - (id.toLowerCase().split(/[-_.\/]/)[0] === String(want).toLowerCase().split(/[-_.\/]/)[0] ? 3 : 0) })).sort((a, b) => a.d - b.d).slice(0, 4).map((x) => x.id);
@@ -1936,13 +2012,13 @@ function uiState() {
     features: { echoReasoning: cfg.echoReasoning !== 'off', thinkLive: cfg.thinkLive, passthrough: cfg.passthrough, inlineThink: cfg.inlineThink, cacheKey: !!cfg.cacheKey },
     learned: { noReasoning: [...S.noReasoning], noEffort: [...S.noEffort], noEcho: S.noEcho, noChatEcho: S.noChatEcho, noParallel: S.noParallel, noIncModels: [...S.noInc], noCacheKey: !!S.noCacheKey, tokenParam: S.tokenParam, maxOutCap: S.maxOutCap || 0 },
     running, chats, lastReasoning: S.lastReasoning, usageUnreported: S.usageUnreported,
-    compaction: { ...S.compaction, contextWindow: cfg.contextWindow, window: cfg.autoCompactWindow, active: running.filter((r) => r.compact).length },
+    compaction: { ...S.compaction, mode: cfg.compactMode, models: LIMITS.all(), contextWindow: cfg.contextWindow, window: cfg.autoCompactWindow, active: running.filter((r) => r.compact).length },
     modelCheck: S.modelCheck || (cfg.modelCheck ? 'Checking…' : 'Disabled'), cost, prices: cfg.prices,
     recent: RECENT.slice().reverse(), log: RING.slice(-150).map(stripAnsi),
     snippet: { env: { ANTHROPIC_BASE_URL: base, ANTHROPIC_AUTH_TOKEN: 'proxy-local', ANTHROPIC_MODEL: cfg.model, ANTHROPIC_DEFAULT_HAIKU_MODEL: cfg.model, ANTHROPIC_DEFAULT_SONNET_MODEL: cfg.model, ANTHROPIC_DEFAULT_OPUS_MODEL: cfg.model, CLAUDE_CODE_SUBAGENT_MODEL: cfg.model, CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(cfg.autoCompactWindow), API_TIMEOUT_MS: '900000' }, model: cfg.model },
   };
 }
-const UI_COMMANDS = /^(models|refresh|cancel|stream|thinking|effort|verbosity|behavior|doctor|cost|status|requests|cache|chats)\b/i;
+const UI_COMMANDS = /^(models|refresh|cancel|stream|thinking|effort|verbosity|behavior|doctor|cost|status|requests|cache|chats|context|compact)\b/i;
 async function uiCommand(req, res) {
   if (req.headers['x-proxy-ui'] !== '1') return sendJson(res, 403, { error: 'missing x-proxy-ui header' });   // a web page on another site cannot send this header
   let t = ''; try { t = String(JSON.parse((await readBody(req)) || '{}').command || '').trim(); } catch (_) { /* bad json */ }
@@ -1972,7 +2048,7 @@ const server = http.createServer(async (req, res) => {
     if (cfg.ui && req.method === 'GET' && p === '/api/state') { if (!isLocal(req)) return sendError(res, 403, 'local only'); return sendJson(res, 200, uiState()); }
     if (cfg.ui && req.method === 'POST' && p === '/api/command') { if (!isLocal(req)) return sendError(res, 403, 'local only'); return await uiCommand(req, res); }
     if (req.method === 'GET' && (p === '/' || p === '/health')) return sendJson(res, 200, { ok: true, version: VERSION, api: S.apiMode, model: cfg.model, models: cfg.models, active: S.active });
-    if (req.method === 'GET' && p.startsWith('/v1/models')) return sendJson(res, 200, { data: cfg.models.map((id) => ({ type: 'model', id, display_name: id, created_at: '2025-01-01T00:00:00Z', max_input_tokens: cfg.contextWindow, max_tokens: 32000, context_window: cfg.contextWindow })), has_more: false, first_id: cfg.models[0], last_id: cfg.models[cfg.models.length - 1] });
+    if (req.method === 'GET' && p.startsWith('/v1/models')) return sendJson(res, 200, { data: cfg.models.map((id) => ({ type: 'model', id, display_name: id, created_at: '2025-01-01T00:00:00Z', max_input_tokens: windowOf(id), max_tokens: 32000, context_window: windowOf(id) })), has_more: false, first_id: cfg.models[0], last_id: cfg.models[cfg.models.length - 1] });
     if (req.method === 'POST' && p === '/v1/messages/count_tokens') {
       let b; try { b = JSON.parse(await readBody(req)); } catch (_) { return sendError(res, 400, 'expected a JSON message request'); }
       if (!b || typeof b !== 'object' || !Array.isArray(b.messages) || (b.tools != null && !Array.isArray(b.tools))) {

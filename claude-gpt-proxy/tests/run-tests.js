@@ -16,7 +16,7 @@ const READ = { name: 'Read', description: 'read', input_schema: { type: 'object'
 function startProxy(port, mport, extraEnv, cfgObj) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gp-')), cf = path.join(dir, 'proxy.config.json'); fs.writeFileSync(cf, JSON.stringify(cfgObj || {}));
   fs.copyFileSync(path.join(__dirname, '..', 'behavior.md'), path.join(dir, 'behavior.md'));
-  const p = spawn(process.execPath, [path.join(__dirname, '..', 'claude-gpt-proxy.js')], { env: { ...process.env, ANTHROPIC_BASE_URL: 'http://127.0.0.1:' + mport, ANTHROPIC_AUTH_TOKEN: 'sk-test', ANTHROPIC_MODEL: 'gpt-test', PROXY_PORT: String(port), PROXY_CONFIG: cf, PROXY_SYNC_SETTINGS: '0', HOME: dir, USERPROFILE: dir, ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const p = spawn(process.execPath, [path.join(__dirname, '..', 'claude-gpt-proxy.js')], { env: { ...process.env, ANTHROPIC_BASE_URL: 'http://127.0.0.1:' + mport, ANTHROPIC_AUTH_TOKEN: 'sk-test', PROXY_COMPACT_MODE: 'provider', ANTHROPIC_MODEL: 'gpt-test', PROXY_PORT: String(port), PROXY_CONFIG: cf, PROXY_SYNC_SETTINGS: '0', HOME: dir, USERPROFILE: dir, ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = ''; p.stdout.on('data', (x) => (out += x)); p.stderr.on('data', (x) => (out += x));
   const h = { p, out: () => out }; (global.__procs = global.__procs || []).push(h); return h;
 }
@@ -297,7 +297,7 @@ cp.spawnSync = (file, args, options) => {
     cenv[pathKey] = cliInstall + path.delimiter + (cenv[pathKey] || '');
   } else {
     fs.mkdirSync(cliInstall);
-    for (const f of ['cli.js', 'claude-proxy.cmd', 'claude-gpt-proxy.js', 'proxy-paths.js', 'behavior.md', 'ui.html', 'start-proxy.cmd', 'extra-models.txt']) fs.copyFileSync(path.join(__dirname, '..', f), path.join(cliInstall, f));
+    for (const f of ['cli.js', 'claude-proxy.cmd', 'claude-gpt-proxy.js', 'proxy-paths.js', 'context.js', 'behavior.md', 'ui.html', 'start-proxy.cmd', 'extra-models.txt']) fs.copyFileSync(path.join(__dirname, '..', f), path.join(cliInstall, f));
   }
   const runCli = (args, input, launcher = 'claude-proxy.cmd') => new Promise((resolve, reject) => {
     const exe = windows ? process.env.ComSpec || 'cmd.exe' : process.execPath;
@@ -363,8 +363,16 @@ cp.spawnSync = (file, args, options) => {
       && fs.readFileSync(pathLog, 'utf8') === '0' + cliInstall
       && ['claude-proxy.cmd', 'cproxy.cmd', 'cli.js', 'claude-gpt-proxy.js'].every((name) => !fs.existsSync(path.join(cliInstall, name))),
     'Windows uninstall removes the installed CLI, server and user PATH entry', c.out.slice(0, 300));
-    ok(fs.readFileSync(configPath, 'utf8') === savedConfig && fs.readFileSync(settingsPath, 'utf8') === savedSettings
-      && fs.readFileSync(behaviorPath, 'utf8') === 'Fixture behavior override\n', 'uninstall preserves provider settings and custom behavior');
+    const remainingSettings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    ok(fs.readFileSync(configPath, 'utf8') === savedConfig
+      && remainingSettings.theme === 'light'
+      && JSON.stringify(remainingSettings.permissions) === JSON.stringify(JSON.parse(savedSettings).permissions)
+      && remainingSettings.env.MY_VAR === '1'
+      && !remainingSettings.env.ANTHROPIC_BASE_URL
+      && !remainingSettings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW
+      && !remainingSettings.model
+      && fs.readFileSync(behaviorPath, 'utf8') === 'Fixture behavior override\n',
+    'uninstall removes proxy settings but preserves provider data and custom behavior');
   }
   try { fs.rmSync(cliHome, { recursive: true, force: true }); } catch (_) { /* ignore */ }
   C.p.kill(); mock.close();

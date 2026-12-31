@@ -94,6 +94,17 @@ function defaultContextCap(settings, file, model) {
   // Claude Code uses the hard context cap to invoke its own recovery before sending a large request.
   return String(contextLimits(file).autoCompactWindow);
 }
+// Claude Code gives Claude model names their full (1M) window even behind a proxy, so it needs to be told when to compact.
+// 100,000 is the smallest window Claude Code accepts; smaller models are covered by the proxy's "prompt is too long" reply.
+function addCompactWindow(settings, file, model) {
+  settings.env = settings.env || {};
+  if (settings.autoCompactWindow !== undefined || settings.modelSettings?.[model]?.autoCompactWindow !== undefined) return false;
+  if (settings.env[COMPACT_WINDOW_ENV] !== undefined || process.env[COMPACT_WINDOW_ENV] !== undefined) return false;
+  const known = readJson(path.join(path.dirname(CFG_FILE), 'model-limits.json'))[model]?.window;
+  const limit = contextLimits(file).autoCompactWindow;
+  settings.env[COMPACT_WINDOW_ENV] = String(Math.max(100000, known ? Math.min(limit, Math.floor(known * 0.85)) : limit));
+  return true;
+}
 function applySettings(o) {   // o = { model, url, full, dry }
   const tmpl = readJson(path.join(HOME_DIR, 'settings.json'));
   const model = o.model || effective().model || (tmpl.model || '');
@@ -111,6 +122,7 @@ function applySettings(o) {   // o = { model, url, full, dry }
   const { file } = effective();
   const cap = defaultContextCap(next, file, oldModel || model);
   if (cap !== undefined) E[CONTEXT_CAP_ENV] = cap;
+  addCompactWindow(next, file, model);
   for (const k of slots) E[k] = model;
   if (E.ANTHROPIC_SMALL_FAST_MODEL !== undefined) E.ANTHROPIC_SMALL_FAST_MODEL = model;
   next.model = model;
@@ -141,13 +153,14 @@ function syncCompactWindow() {
   const settings = readJson(SETTINGS);
   if (settings.env?.ANTHROPIC_BASE_URL !== URL_LOCAL) return;
   const cap = defaultContextCap(settings, file, settings.model || model);
-  if (cap === undefined) return;
-  settings.env[CONTEXT_CAP_ENV] = cap;
+  const added = addCompactWindow(settings, file, settings.model || model);
+  if (cap === undefined && !added) return;
+  if (cap !== undefined) settings.env[CONTEXT_CAP_ENV] = cap;
   const pending = `${SETTINGS}.proxy-${process.pid}.tmp`;
   try {
     fs.writeFileSync(pending, JSON.stringify(settings, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     fs.renameSync(pending, SETTINGS);
-    say(`Claude Code will use a ${cap}-token context cap for auto-compaction after it restarts.`);
+    say(`Claude Code will auto-compact at ${settings.env[COMPACT_WINDOW_ENV] || cap} tokens after it restarts.`);
   } catch (e) {
     if (e.code !== 'EEXIST' && fs.existsSync(pending)) fs.unlinkSync(pending);
     say(`Could not update Claude Code's auto-compaction window (${e.code || e.name}). Run claude-proxy settings to apply it.`);
@@ -157,7 +170,15 @@ function syncCompactWindow() {
 /* ---- proxy process ---- */
 function overrides(a) { const e = {}; if (a.url) e.CCP_BASE_URL = a.url; if (a.token) e.CCP_API_KEY = a.token; if (a.model) e.CCP_MODEL = a.model; if (a.port) e.PROXY_PORT = String(a.port); return e; }
 async function waitUp(ms) { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await running()) return true; await sleep(400); } return false; }
+// Older example configs sent opus / fable to "gpt-6-astra", a model most providers do not have.
+function dropOldAstra() {
+  const c = readJson(configFileToRead());
+  if (c.aliases?.astra !== 'gpt-6-astra' || effective().model === 'gpt-6-astra') return;
+  editConfig((x) => { delete x.aliases.astra; });
+  say('Removed the old "astra": "gpt-6-astra" line from proxy.config.json.');
+}
 async function start(a) {
+  dropOldAstra();
   syncCompactWindow();
   if (await running()) { say(`The proxy is already running at ${URL_LOCAL}  (dashboard: ${URL_LOCAL}/ui)`); if (a.url || a.token || a.model) say('You gave new values - run  claude-proxy restart  with them.'); return true; }
   const e = effective(); const ov = overrides(a);
@@ -169,7 +190,7 @@ async function start(a) {
   if (process.env.CCP_HOME) env.CCP_HOME = HOME_DIR;
   if (process.env.ANTHROPIC_BASE_URL && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?/i.test(process.env.ANTHROPIC_BASE_URL) && !ov.CCP_BASE_URL && !e.file.baseUrl) delete env.ANTHROPIC_BASE_URL;   // left over from Claude Code: it points at the proxy itself
   say(`Starting the proxy:  provider ${url}   model ${model}`);
-  const entry = path.join(HOME_DIR, 'claude-gpt-proxy.js');
+  const entry = path.join(HOME_DIR, Object.keys(readJson(configFileToRead()).providers || {}).length ? 'hub.js' : 'claude-gpt-proxy.js');
   if (!fs.existsSync(entry)) die('claude-gpt-proxy.js not found in ' + HOME_DIR);
   if (a.here || (!isWin && !a.background)) {
     const r = cp.spawnSync(process.execPath, [entry], { stdio: 'inherit', env, cwd: HOME_DIR });
@@ -205,9 +226,9 @@ async function stop() {
 const WINDOWS_EDITABLE_FILES = ['behavior.md', 'extra-models.txt'];
 const WINDOWS_INSTALL_FILES = [
   'ui.html', 'start-proxy.cmd', 'proxy-ctl.cmd', 'cproxy.cmd',
-  'claude-astra.cmd', 'claude-gpt.cmd', 'claude-sol.cmd', 'install-commands.cmd',
+  'claude-gpt.cmd', 'claude-sol.cmd', 'install-commands.cmd',
   'README.md', 'README.txt', 'CHANGELOG-v4.txt', 'CHANGELOG-v5.txt', 'proxy.config.json.example',
-  'project-astra.settings.local.json.example', 'claude-gpt-proxy.js', 'claude-proxy.cmd', 'proxy-paths.js', 'cli.js',
+  'claude-gpt-proxy.js', 'claude-proxy.cmd', 'proxy-paths.js', 'cli.js', 'context.js', 'hub.js', 'CHANGELOG-v6.txt', 'package.json',
   ...WINDOWS_EDITABLE_FILES,
 ];
 
@@ -222,6 +243,41 @@ function installWindows() {
     }
   }
   registerWindowsPath(true);
+}
+
+/** Takes the proxy back out of Claude Code's settings.json, so `claude` works without it. A backup is kept. */
+function cleanSettings() {
+  if (!fs.existsSync(SETTINGS)) return;
+  let s;
+  try { s = JSON.parse(fs.readFileSync(SETTINGS, 'utf8')); } catch (_) { return say(`${SETTINGS} is not valid JSON, so it was left alone.`); }
+  if (!s?.env || !/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/?$/i.test(s.env.ANTHROPIC_BASE_URL || '') || new URL(s.env.ANTHROPIC_BASE_URL).port !== String(PORT)) return;
+  const backup = `${SETTINGS}.backup-uninstall-${stamp()}`;
+  fs.copyFileSync(SETTINGS, backup);
+  const mine = new Set([s.model, effective().model].filter(Boolean));
+  for (const k of Object.keys(s.env)) if (/^ANTHROPIC_(MODEL|SMALL_FAST_MODEL|DEFAULT_\w+_MODEL)$|^CLAUDE_CODE_SUBAGENT_MODEL$/.test(k) && mine.has(s.env[k])) delete s.env[k];
+  delete s.env.ANTHROPIC_BASE_URL;
+  if (s.env.ANTHROPIC_AUTH_TOKEN === 'proxy-local') delete s.env.ANTHROPIC_AUTH_TOKEN;
+  delete s.env[CONTEXT_CAP_ENV]; delete s.env[COMPACT_WINDOW_ENV];
+  if (mine.has(s.model)) { delete s.modelSettings?.[s.model]; delete s.model; }
+  writeJson(SETTINGS, s);
+  say(`Removed the proxy from Claude Code's settings. Backup: ${backup}`);
+}
+
+function purgeData() {
+  fs.rmSync(path.join(path.dirname(CFG_FILE), 'engines'), { recursive: true, force: true });
+  for (const name of ['proxy.config.json', 'model-limits.json', 'extra-keys.txt']) fs.rmSync(path.join(path.dirname(CFG_FILE), name), { force: true });
+  fs.rmSync(logDir, { recursive: true, force: true });
+  say('Deleted the saved provider settings, API keys and logs.');
+}
+
+const REPO = 'Phoenix22-4/prooxy';
+function update() {
+  if (isWin && !__dirname.includes('node_modules')) {
+    const script = `& ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/${REPO}/main/claude-gpt-proxy/install.ps1')))`;
+    return cp.spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script], { stdio: 'inherit' }).status === 0;
+  }
+  if (!__dirname.includes('node_modules')) { say('This copy was not installed by a package manager. Update it with  git pull  in its folder.'); return true; }
+  return cp.spawnSync(isWin ? 'npm.cmd' : 'npm', ['install', '-g', `github:${REPO}`], { stdio: 'inherit', shell: isWin }).status === 0;
 }
 
 /** Stops the proxy and removes its Windows program files and user PATH entry. Returns false if shutdown fails. */
@@ -366,7 +422,11 @@ const HELP = `claude-proxy - control the Claude Code proxy from any folder
   claude-proxy claude [claude args...]    start the proxy if needed, then run Claude Code pointed at it
   claude-proxy doctor | logs [n] | cost | refresh | cmd <any proxy command>
   claude-proxy install                    install for the current Windows user
-  claude-proxy uninstall                  stop the proxy and remove the installed program and its user PATH entry
+  claude-proxy uninstall [--purge]        stop, remove the program and take the proxy out of Claude Code's settings (--purge = also keys and logs)
+  claude-proxy provider add <name> <url> <model> --token <key>   |   provider remove <name>   |   providers
+  claude-proxy update | version           get the newest version / show this one
+  claude-proxy context                    model context windows and chat sizes
+  claude-proxy compact local|provider     who writes the /compact summary (local = 0 tokens)
 
 Order of values: command flags  >  proxy.config.json  >  environment (PowerShell: $env:ANTHROPIC_AUTH_TOKEN="..." )  >  extra-keys.txt / extra-models.txt
 `;
@@ -447,15 +507,38 @@ async function main() {
     case 'doctor': case 'cost': case 'refresh': case 'chats': case 'requests': case 'cache': { const t = await admin(cmd, a._.join(' ')); return say(t == null ? 'The proxy is not running.  claude-proxy start' : t); }
     case 'cmd': { const t = await admin(a._[0] || 'help', a._.slice(1).join(' ')); return say(t == null ? 'The proxy is not running.  claude-proxy start' : t); }
     case 'install': {
-      if (!isWin) { say(`Add this to your shell profile:\n  export PATH="$PATH:${HOME_DIR}"\nand make the file executable:  chmod +x "${path.join(HOME_DIR, 'claude-proxy')}"`); return; }
+      if (!isWin) { say(`Install for every folder with:  npm install -g github:Phoenix22-4/prooxy\nOr, to use this copy, add this to your shell profile:\n  export PATH="$PATH:${HOME_DIR}"\nand make the file executable:  chmod +x "${path.join(HOME_DIR, 'claude-proxy')}"`); return; }
       installWindows();
       say(`Installed in ${WINDOWS_INSTALL_DIR} and registered it on your user PATH.`);
       return;
     }
     case 'uninstall': {
-      if (!isWin) return say('Remove the PATH line from your shell profile.');
-      if (!(await uninstallWindows())) process.exitCode = 1;
-      return;
+      const purge = argv.includes('--purge');
+      if (!(await stop())) { process.exitCode = 1; return; }
+      cleanSettings();   // before the config goes away: it names the proxy's model
+      if (purge) purgeData();
+      if (isWin && !__dirname.includes('node_modules')) { if (!(await uninstallWindows())) process.exitCode = 1; return; }
+      return say(__dirname.includes('node_modules') ? 'Now remove the program:  npm uninstall -g claude-gpt-proxy' : 'Now delete this folder to remove the program.');
+    }
+    case 'version': case '--version': case '-v': return say('claude-gpt-proxy ' + require('./package.json').version);
+    case 'update': if (!update()) process.exitCode = 1; return;
+    case 'providers': {
+      const list = readJson(configFileToRead()).providers || {};
+      return say((await running() && Object.keys(list).length ? await admin('providers') : null) || ['default (your main settings)', ...Object.entries(list).map(([n, p]) => `${n}  ${p.baseUrl}  ${p.model}`)].join('\n'));
+    }
+    case 'provider': {
+      const [action, name, url, model] = a._;
+      if (action === 'remove' && name) { editConfig((c) => { delete c.providers?.[name]; }); fs.rmSync(path.join(path.dirname(CFG_FILE), 'engines', name.replace(/[^a-z0-9_-]/gi, '')), { recursive: true, force: true }); return say(`Removed ${name}. Run  claude-proxy restart --no-prompt`); }
+      if (action !== 'add' || !/^[a-z0-9_-]+$/i.test(name || '') || name === 'default' || !/^https?:\/\//i.test(url || '') || !model) return die('Use:  claude-proxy provider add <name> <url> <model> --token <key>   |   provider remove <name>');
+      const key = a.token || process.env.CCP_PROVIDER_KEY;
+      if (!key) return die('Add the key with --token <key> (or set CCP_PROVIDER_KEY).');
+      editConfig((c) => { c.providers = { ...c.providers, [name]: { baseUrl: url, apiKey: key, model } }; });
+      return say(`Added ${name}. Run  claude-proxy restart --no-prompt  then in Claude Code:  /model ${name}/${model}`);
+    }
+    case 'context': case 'compact': {
+      if (cmd === 'compact' && ['local', 'provider'].includes(a._[0])) { editConfig((c) => { c.compactMode = a._[0]; }); }
+      const out = (await running()) ? await admin(cmd, a._[0]) : null;
+      return say(out || (cmd === 'compact' ? `Saved. compactMode = ${readJson(configFileToRead()).compactMode || 'local'}` : 'The proxy is not running. Start it with  claude-proxy start'));
     }
     default: say(`Unknown command: ${cmd}\n`); say(HELP); process.exit(1);
   }

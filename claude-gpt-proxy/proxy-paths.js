@@ -8,7 +8,10 @@ const installDir = path.resolve(process.env.CCP_HOME || __dirname);
 const localAppData = path.resolve(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'));
 const useUserDir = process.platform === 'win32' && !process.env.CCP_HOME && !process.env.PROXY_CONFIG;
 const configName = 'proxy.config.json';
-const defaultDir = useUserDir ? path.join(localAppData, 'ClaudeGPTProxy') : installDir;
+// An npm install is replaced on every update, so settings and keys must live outside it.
+const packaged = !process.env.CCP_HOME && !process.env.PROXY_CONFIG && /[\\/]node_modules[\\/]/.test(__dirname);
+const defaultDir = useUserDir ? path.join(localAppData, 'ClaudeGPTProxy') : packaged ? path.join(os.homedir(), '.claude-gpt-proxy') : installDir;
+try { if (packaged) fs.mkdirSync(defaultDir, { recursive: true }); } catch (_) { /* reported on first write */ }
 const configFile = path.resolve(process.env.PROXY_CONFIG || path.join(defaultDir, configName));
 const dataDir = path.dirname(configFile);
 const logDir = path.join(dataDir, 'logs');

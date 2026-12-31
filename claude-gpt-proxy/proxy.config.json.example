@@ -1,17 +1,8 @@
 {
+  "compactMode": "local",
   "baseUrl": "https://your-provider.example",
   "apiKey": "",
   "model": "gpt-6.2-sol",
-  "aliases": {
-    "sol": "",
-    "astra": "gpt-6-astra"
-  },
-  "slots": {
-    "haiku": "sol",
-    "sonnet": "sol",
-    "opus": "astra",
-    "fable": "astra"
-  },
   "syncSettings": true,
   "settingsPath": "",
   "tiers": {

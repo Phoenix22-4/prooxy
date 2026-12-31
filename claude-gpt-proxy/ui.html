@@ -317,6 +317,11 @@ button.danger { color: var(--danger); }
           <dl class="facts" id="reasoning-facts"></dl>
           <p class="note">Press <kbd>Ctrl+O</kbd> in Claude Code to reveal thinking summaries and progress notes in the verbose transcript.</p>
         </article>
+        <article class="panel">
+          <div class="panel-top"><h3>Providers &amp; model windows</h3></div>
+          <dl class="facts" id="provider-facts"></dl>
+          <p class="note">Add a provider with <code>claude-proxy provider add</code>, then pick it in Claude Code with <code>/model name/model</code>.</p>
+        </article>
       </div>
     </section>
 
@@ -544,7 +549,15 @@ function renderUsage(state) {
   $('provider-pricing').hidden = new URL(state.provider).hostname !== 'agentrouter.org';
 }
 
+function renderProviders(state) {
+  const rows = [];
+  for (const p of state.providers || []) rows.push([p.name, (p.up ? 'Running · ' : 'DOWN · ') + p.model]);
+  for (const [model, v] of Object.entries(state.compaction.models || {})) rows.push([model, formatTokens(v.window) + ' tokens (' + v.source + ')']);
+  facts('provider-facts', rows.length ? rows : [['Model windows', 'None reported by the provider yet']]);
+}
+
 function renderConversation(state) {
+  renderProviders(state);
   const cp = state.compaction;
   const chat = state.chats.filter((item) => item.context).sort((a, b) => a.idle - b.idle)[0];
   const context = chat?.context;
@@ -556,7 +569,8 @@ function renderConversation(state) {
   $('context-progress').value = context?.input ?? 0;
   facts('compact-facts', [
     ['Default client cap', formatTokens(cp.window) + ' tokens'],
-    ['Upstream context limit', formatTokens(cp.contextWindow) + ' tokens'],
+    ['Upstream context limit', formatTokens(cp.models?.[chat?.model]?.window ?? cp.contextWindow) + (cp.models?.[chat?.model] ? ' tokens (from ' + cp.models[chat.model].source + ')' : ' tokens (assumed)')],
+    ['Summary written by', cp.mode === 'local' ? 'The proxy (0 tokens)' : 'Your model'],
     ['Summaries delivered', cp.completed + ' of ' + cp.requests + ' requested'],
   ]);
 

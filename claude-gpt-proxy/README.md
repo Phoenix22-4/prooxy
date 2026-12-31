@@ -1,63 +1,113 @@
-# Claude Code GPT Proxy for Windows
+# Claude GPT Proxy v6
 
-Requires Node.js 18 or newer. Install Claude Code to use the proxy from the `claude` command.
+Use Claude Code with any provider that speaks the OpenAI format. Needs Node.js 18+ and Claude Code.
 
-## Install and start from PowerShell
+## Install
 
-Paste this command into PowerShell from any folder to download, install, and start the proxy.
+Windows (PowerShell):
 
 ```powershell
 & ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/Phoenix22-4/prooxy/main/claude-gpt-proxy/install.ps1')))
 ```
 
-The installer puts the program in `%LOCALAPPDATA%\Programs\ClaudeGPTProxy` and registers `claude-proxy` on your user PATH. The command works from any folder in the current PowerShell session and in new PowerShell or Command Prompt windows. Run the same install command to upgrade.
+Windows, macOS or Linux (npm):
 
-On first start, enter your provider base URL, API key, and model ID. The key is visible as you enter it. The command saves the provider details and configures Claude Code to use the local proxy. Run `claude` in your project folder once the proxy is running.
-
-## Start again
-
-```powershell
+```sh
+npm install -g github:Phoenix22-4/prooxy
 claude-proxy start
 ```
 
-Press Enter at each prompt to reuse the saved values. Matching config and Claude Code settings stay as they are. When provider details change, the command saves them and restarts a running proxy.
+Both download from GitHub, so they give v6 only after v6 is pushed there. From an unzipped copy on Windows, double-click `install-commands.cmd`.
 
-Use `claude-proxy start --no-prompt --here` to run in the current terminal and press **Ctrl+C** there to stop it. Use `claude-proxy status` to check the server or `claude-proxy stop` to stop it from another terminal. Use `claude-proxy start --no-prompt --background` for an unattended launch. Open the dashboard via `claude-proxy ui` or at [http://127.0.0.1:8787/ui](http://127.0.0.1:8787/ui). The dashboard shows request activity, pricing coverage, provider controls, and copyable setup commands.
+macOS or Linux, one line (also installs Claude Code if missing):
 
-If model discovery returns HTTP 401, the provider rejected the credential for its model-list endpoint. Enter an active API key issued for your provider base URL. You can enter the exact model ID from the provider dashboard if it does not supply a list.
+```sh
+curl -fsSL https://raw.githubusercontent.com/Phoenix22-4/prooxy/main/claude-gpt-proxy/install.sh | sh
+```
 
-## View reasoning in Claude Code
+There is no `pip` package: the proxy is a Node.js program. Update Claude Code itself with `claude update`, and the proxy with `claude-proxy update`.
 
-Press **Ctrl+O** in Claude Code to reveal thinking summaries and progress notes in the verbose transcript. When a provider supplies a reasoning summary, the proxy streams it or forwards the completed summary. On GPT tool turns, the model can also provide a short public note explaining what it learned and why it chose the next step. The proxy shows this note before the tools if the provider sent no summary. Private chain-of-thought stays with the provider.
+On first start enter the provider URL, API key and model. Then run `claude-proxy claude` in your project folder.
 
-The dashboard reports whether the latest request delivered a summary or a progress note and how many reasoning tokens the provider reported. The **Thinking text** control applies to both kinds of text. Keep Claude Code's verbose view off to collapse the details.
+## Commands
 
-If you use an older config with custom thinking options, set `thinkLive` to `true`, `thinkLiveMinChars` to `0`, and your tier's `thinkStyle` and `thinkChars` to `"full"` and `0` for live display without shortening.
+| Command | What it does |
+| - | - |
+| `claude-proxy start` / `stop` / `restart` / `status` | run the proxy |
+| `claude-proxy claude` | start Claude Code through the proxy |
+| `claude-proxy models` / `model <name>` | list and switch models |
+| `claude-proxy context` | each model's context size and each chat's size |
+| `claude-proxy compact local` or `provider` | who writes the summary |
+| `claude-proxy settings` | update Claude Code's settings (backup first) |
+| `claude-proxy doctor` / `logs` / `cost` / `ui` | diagnose, log, spend, dashboard |
+| `claude-proxy update` / `version` | upgrade, show version |
+| `claude-proxy uninstall [--purge]` | remove; `--purge` also deletes keys and logs |
 
-## Compaction in Claude Code
+## Context and compaction
 
-Run `/compact` in Claude Code to summarize the conversation and continue in the same session. Claude Code also requests a summary as it approaches its auto-compaction window. It reserves room for the summary and replaces the older conversation with the resulting text.
+- The proxy learns each model's size from the provider. If your provider does not say, add it: `"modelLimits": { "your-model": 128000 }` in `proxy.config.json`.
+- `compactMode` `local` (default) uses no provider tokens and keeps a factual record. `provider` gives a richer summary and costs tokens.
+- Restart Claude Code after upgrading so it reads the new settings.
 
-Launch with `claude-proxy claude` or `claude-gpt` from your project folder to use the proxy's compaction defaults. The launcher and settings command set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to 120,000 by default, capped by `contextWindow` in `proxy.config.json`. Claude Code uses this cap to trigger recovery for GPT models when it needs to make room for the next answer. Set `autoCompactWindow` in the proxy config to choose another default. Existing Claude Code context and compaction settings take precedence. Restart Claude Code after upgrading to pick up the cap. The dashboard shows the proxy default and the latest compaction results for each chat.
+## Claude Code tools
 
-## Token usage and spend
+Your model receives the tools Claude Code offers. You ask in plain words and it picks the tool.
 
-The local dashboard and completed request logs use the provider's reported token counts. Input includes cached tokens. A `~` marks an estimate while the request is running or when the provider omits usage. Exact reported counts are also recorded in `logs/usage.csv`.
+| Tool or feature | How to use it |
+| - | - |
+| Read, Grep, Glob | "find where the login is checked" |
+| Edit, Write | "fix it and save the file" |
+| Bash | "run the tests"; Claude Code asks permission first |
+| Todo / task lists | "make a task list and work through it" |
+| Sub-agents | "use a sub-agent to search the project" |
+| Skills and slash commands | type `/` to see them |
+| MCP tools | add them in Claude Code with `claude mcp add` |
+| `/compact`, `/context`, `/model` | shorten the chat, see its size, switch model |
+| `Ctrl+O` | show thinking summaries, when the provider sends them |
 
-The default AgentRouter estimate for `gpt-6.2-sol` uses its public default-group rates of $4 per million input tokens and $20 per million output tokens. [Model pricing](https://agentrouter.org/api/pricing) · [Credit conversion](https://agentrouter.org/api/status)
+Server tools such as Anthropic's web search are not provided.
 
-AgentRouter's public rates omit the cached-input price. In that case the dashboard and request log show a partial estimate from uncached input and output. If the provider omits the cache breakdown, the partial estimate includes only output. The dashboard reports how many requests it fully priced. Your provider account shows the actual credits charged.
+## Files, images and thinking
 
-Use `prices` in `proxy.config.json` to set a model's rates for your account. Set `in` and `out` in USD per million tokens and `cache` to the fraction of the input rate charged for a cached token. Select **Reload config** in the dashboard to apply the rates to new requests. Local totals cover the current proxy run or the time since the last usage reset.
+Images, PDFs and text documents are passed on; whether they can be read depends on the model. Tool output over `maxToolResultChars` (80,000) is shortened. Thinking text is streamed when the provider returns it, and Claude Code's effort setting is mapped to low, medium or high.
+
+## Why auto-compact or a tool may seem broken
+
+- **Auto-compact:** Claude Code assumes a large window for Claude model names. Run `claude-proxy settings`, restart Claude Code, and check `claude-proxy context`.
+- **WebSearch:** it runs on Anthropic's servers, so it cannot work through another provider.
+- **A tool call fails:** the model sent bad arguments. The proxy repairs common mistakes; a stronger model makes fewer.
+
+## Saving tokens and laptop power
+
+- Keep `compactMode` on `local`.
+- A large output identical to an earlier one is sent once.
+- `behavior off` (typed in the proxy window) drops the extra instructions sent with each request, at some cost to tool accuracy.
+- Run `claude-proxy start --background` and keep the dashboard tab closed when you do not need it.
+
+## What v6 fixes
+
+See `CHANGELOG-v6.txt`. In short: compaction, free `/compact`, chat-only providers, a hard-coded model name, missing token counts, more parallel requests, several providers, cross-platform uninstall and update.
+
+## Several chats and several providers
+
+One proxy serves many Claude Code windows. `concurrency` and `maxConcurrency` in the config set how many requests run at once; your provider's rate limit still applies.
+
+```sh
+claude-proxy provider add deep https://api.example.com MODEL-NAME --token YOUR-KEY
+claude-proxy restart --no-prompt
+claude-proxy providers
+```
+
+In Claude Code, `/model deep/MODEL-NAME` uses that provider. Other names use your main one. The dashboard's controls and spend figures cover the main provider; `claude-proxy cost`, `status` and `context` show all of them. Start through `claude-proxy`, not `start-proxy.cmd`, which runs the main provider only.
+
+## Limits
+
+The proxy translates formats. How well the model reasons and uses tools depends on the model itself.
 
 ## Uninstall
 
-```powershell
-claude-proxy uninstall
-```
+`claude-proxy uninstall` stops the proxy and takes it out of Claude Code's settings (a backup is kept). After an npm install, also run `npm uninstall -g claude-gpt-proxy`.
 
-Run this from any folder. It stops the proxy and removes the program files and the user PATH entry. The provider config and logs remain in `%LOCALAPPDATA%\ClaudeGPTProxy` for reinstall. Editable `behavior.md` and `extra-models.txt` files remain in the installation folder.
+## Tests
 
-To return Claude Code to its previous provider, restore the backup from before setup to `%USERPROFILE%\.claude\settings.json`. The proxy names its backups `settings.json.backup-*` in that folder. If the proxy created the settings file, remove its localhost provider and model overrides.
-
-Run `node tests/run-tests.js` from the extracted source to test with a local fake provider.
+`node tests/run-tests.js`, `node tests/v6-tests.js` (written for Linux) and `node tests/v6-extra.js`. All use a fake provider.
