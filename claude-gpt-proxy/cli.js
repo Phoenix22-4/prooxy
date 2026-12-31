@@ -115,7 +115,7 @@ function applySettings(o) {   // o = { model, url, full, dry }
   if (!model) die('No model known yet. Run  claude-proxy set model <name>  first, or pass  --model <name>.');
   let cur = {}, existed = fs.existsSync(SETTINGS);
   if (existed && !o.full) { try { cur = JSON.parse(fs.readFileSync(SETTINGS, 'utf8')); } catch (e) { die(`${SETTINGS} is not valid JSON (${e.message}). I did not touch it. Fix it, or use  --full  to replace it from the template (a backup is made).`); } }
-  const before = JSON.stringify(cur), next = o.full ? JSON.parse(JSON.stringify(tmpl)) : cur;
+  const before = JSON.stringify(cur), next = o.full ? JSON.parse(JSON.stringify(tmpl)) : JSON.parse(JSON.stringify(cur));
   next.env = next.env || {};
   const oldModel = next.model;
   const E = next.env;
@@ -143,10 +143,11 @@ function applySettings(o) {   // o = { model, url, full, dry }
   for (const k of Object.keys(b)) if (a[k] !== b[k]) changed.push(`  ${a[k] === undefined ? '+' : '~'} ${k} = ${b[k].slice(0, 70)}`);
   for (const k of Object.keys(a)) if (b[k] === undefined && o.full) changed.push(`  - ${k}`);
   if (before === after && existed) { if (!o.quiet) say(`settings.json already up to date: ${SETTINGS}`); return; }
+  if (existed && changed.length === 0) { if (!o.quiet) say(`settings.json already up to date: ${SETTINGS}`); return; }
   if (o.dry) { say(`(dry run) would change ${SETTINGS}:\n` + (changed.join('\n') || '  (new file)')); return; }
   if (existed) { const bk = `${SETTINGS}.backup-${stamp()}`; fs.copyFileSync(SETTINGS, bk); say('Backup saved: ' + bk); }
   writeJson(SETTINGS, next);
-  say(`Updated ${SETTINGS}${o.full ? ' (replaced from the template)' : ' (your other settings were kept)'}:\n` + (changed.slice(0, 40).join('\n') || '  (new file)'));
+  say(`Updated ${SETTINGS}${o.full ? ' (replaced from the template)' : ' (your other settings were kept)'}:\n` + (changed.slice(0, 40).join('\n') || (!existed ? '  (new file)' : '  (formatting updated)')));
   say('Restart Claude Code to pick it up.');
 }
 
@@ -448,6 +449,7 @@ async function main() {
     case 'help': case '-h': case '--help': return say(HELP);
     case 'start': {
       if (!a.noPrompt && !a.url && !a.token && !a.model) {
+        if (await running()) { await start(a); return; }
         const changed = await configure(true);
         if (changed && await running() && !(await stop())) { process.exitCode = 1; return; }
       }

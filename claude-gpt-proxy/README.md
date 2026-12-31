@@ -19,7 +19,7 @@ This is the same install command on Windows, macOS, and Linux. On first start, e
 
 There is no `pip` package: the proxy is a Node.js program. Update Claude Code itself with `claude update`, and the proxy with `claude-proxy update`.
 
-On first start enter the provider URL, API key and model. Then run `claude-proxy claude` in your project folder.
+On first start enter the provider URL, API key and model. If the proxy is already running, `claude-proxy start` reports that without prompting or changing settings. Then run `claude-proxy claude` in your project folder.
 
 ## Commands
 

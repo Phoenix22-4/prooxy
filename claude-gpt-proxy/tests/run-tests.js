@@ -322,6 +322,11 @@ cp.spawnSync = (file, args, options) => {
   ok(/Proxy is up/.test(c.out) && firstSettings.model === 'deepseek-test' && JSON.parse((await get(cliPort, '/health')).text).model === 'deepseek-test', 'first start configures Claude Code and starts the server');
   ok(firstSettings.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS === (windows ? '65536' : '120000'), 'setup caps the client context within the configured window');
   if (windows) ok(setup.contextWindow === 65536 && fs.readFileSync(legacyPath, 'utf8') === legacy && c.out.includes(configPath), 'Windows start saves under LocalAppData and preserves existing options');
+  const runningConfig = fs.readFileSync(configPath, 'utf8'), runningSettings = fs.readFileSync(settingsPath, 'utf8');
+  c = await runCli(['start']);
+  ok(c.code === 0 && /already running/.test(c.out) && !/Press Enter to keep|Provider base URL/.test(c.out)
+    && fs.readFileSync(configPath, 'utf8') === runningConfig && fs.readFileSync(settingsPath, 'utf8') === runningSettings,
+  'start detects an existing proxy before prompting or rewriting settings', c.out);
   const compactWindow = firstSettings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
   firstSettings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(Number(compactWindow) + 1000);
   fs.writeFileSync(settingsPath, JSON.stringify(firstSettings));
@@ -346,6 +351,13 @@ cp.spawnSync = (file, args, options) => {
   c = await cli('settings'); const ns = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
   ok(ns.model === 'gpt-test' && ns.env.ANTHROPIC_BASE_URL === 'http://127.0.0.1:' + cliPort && ns.env.ANTHROPIC_DEFAULT_OPUS_MODEL === 'gpt-test' && ns.env.MY_VAR === '1' && ns.permissions.allow[0] === 'Bash(echo hi)' && ns.theme === 'light', 'settings merges proxy keys and keeps your other settings');
   ok(fs.readdirSync(cliHome).some((x) => x.startsWith('claude-settings.json.backup-')), 'settings made a backup first');
+  const currentSettings = fs.readFileSync(settingsPath, 'utf8');
+  const backupsBeforeNoop = fs.readdirSync(cliHome).filter((x) => x.startsWith('claude-settings.json.backup-')).length;
+  c = await cli('settings');
+  ok(/already up to date/.test(c.out) && !/new file/.test(c.out)
+    && fs.readFileSync(settingsPath, 'utf8') === currentSettings
+    && fs.readdirSync(cliHome).filter((x) => x.startsWith('claude-settings.json.backup-')).length === backupsBeforeNoop,
+  'settings does not rewrite or back up an already-current file', c.out);
   const configTime = fs.statSync(configPath).mtimeMs;
   const settingsTime = fs.statSync(settingsPath).mtimeMs;
   c = await runCli(['start', '--background'], '\r\n\r\n\r\n');
