@@ -64,7 +64,7 @@ module.exports = function createPassthrough(P, G) {
     let c = COST.get(model); if (!c) { c = { reqs: 0, in: 0, cached: 0, out: 0, usd: 0, priced: false, knownReqs: 0, knownUsd: 0 }; COST.set(model, c); }
     c.reqs++; c.in += u.in + u.cached; c.cached += u.cached; c.out += u.out;
     const pr = cfg.prices[model];
-    if (pr && pr.in != null && pr.out != null) { const usd = (u.in * pr.in + u.cached * (pr.cache != null ? pr.cache : pr.in) + u.out * pr.out) / 1e6; c.usd += usd; c.priced = true; c.knownReqs++; c.knownUsd += usd; }
+    if (pr && pr.in != null && pr.out != null) { const group = pr.group ?? 1, usd = (u.in * pr.in + u.cached * pr.in * (pr.cache ?? 1) + u.out * pr.out) * group / 1e6; c.usd += usd; c.priced = true; c.knownReqs++; c.knownUsd += usd; }
   }
 
   function once(url, headers, payload, ac, onResponse) {

@@ -285,6 +285,8 @@ claude-proxy compaction condensed
 
 The dashboard's Context & compaction panel shows the last compaction's input and summary output tokens. A `~` marks a local estimate; provider-reported counts are shown when available. `model` can still be interrupted by provider outages; choose `local` to remove the compaction provider call entirely.
 
+For cost estimates, `prices` entries accept `in` and `out` USD per million tokens, optional `cache` (cached-input price as a fraction of input price), and optional `group` multiplier (default `1`). These are estimates based on provider-reported usage, not provider billing records. AgentRouter's public pricing endpoint exposes quota ratios, not account-specific USD rates; configure the USD rates and group ratio from your account's billing details.
+
 Also: tell Claude Code the real context size with `claude-proxy context <tokens>` (it sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` and the auto-compact window). If a provider refuses a request for size, the proxy answers `prompt is too long: <sent> tokens > <limit> maximum` with the provider's real numbers, which Claude Code understands, and it learns the limit.
 
 ---

@@ -16,7 +16,8 @@
         "gpt-x": {
           "in": 2,
           "out": 10,
-          "cache": 0.2
+          "cache": 0.2,
+          "group": 1
         }
       }
     },

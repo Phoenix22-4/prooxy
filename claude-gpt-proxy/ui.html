@@ -333,7 +333,7 @@ button.danger { color: var(--danger); }
         <details class="pricing">
           <summary>Pricing details</summary>
           <div id="price-rates" class="table-scroll" tabindex="0" aria-label="Configured prices"></div>
-          <p class="note">Rates are USD per million tokens. To set account-specific rates, edit <code>prices</code> in the proxy config and select Reload config. Set <code>cache</code> to the fraction of the input rate charged for a cached token. New requests use the updated rates.</p>
+          <p class="note">Rates are USD per million tokens. Set <code>group</code> to your account multiplier, and <code>cache</code> to the fraction of the input rate charged for cached tokens. Public AgentRouter ratio data is not a USD price; estimates use configured rates and provider-reported token counts. New requests use updated config rates.</p>
           <p class="note" id="provider-pricing" hidden><a href="https://agentrouter.org/api/pricing">AgentRouter public rates</a> · <a href="https://agentrouter.org/console/log">AgentRouter billing history</a></p>
         </details>
       </article>
@@ -559,8 +559,8 @@ function renderUsage(state) {
   const missing = state.usageUnreported ? count.format(state.usageUnreported) + ' requests have missing usage. ' : '';
   setText('usage-note', (total && !complete ? 'Partial estimates include charges with known token counts and rates. ' : '') +
     missing + 'Input includes cached tokens. Your provider records billed credits.');
-  table('price-rates', [['Model'], ['Input', 1], ['Cached input', 1], ['Output', 1]], Object.entries(state.prices).map(([model, rate]) => [
-    esc(model), currency.format(rate.in), rate.cache == null ? 'Rate missing' : currency.format(rate.in * rate.cache), currency.format(rate.out),
+  table('price-rates', [['Model'], ['Input / 1M', 1], ['Group'], ['Cached / 1M', 1], ['Output / 1M', 1]], Object.entries(state.prices).map(([model, rate]) => [
+    esc(model), currency.format(rate.in * (rate.group ?? 1)), '×' + (rate.group ?? 1), rate.cache == null ? 'Rate missing' : currency.format(rate.in * (rate.cache ?? 1) * (rate.group ?? 1)), currency.format(rate.out * (rate.group ?? 1)),
   ]), 'No model rates configured.');
   $('provider-pricing').hidden = new URL(state.provider).hostname !== 'agentrouter.org';
 }

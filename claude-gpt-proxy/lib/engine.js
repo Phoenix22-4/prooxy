@@ -88,7 +88,7 @@ function loadConfig() {
   const al = f.aliases || {};   // sol = your main model (ANTHROPIC_MODEL), astra = the stronger model for the opus / fable slots
   c.aliases = { sol: String(al.sol || env('PROXY_ALIAS_SOL') || c.model), astra: String(al.astra || env('PROXY_ALIAS_ASTRA') || c.model) };   // the stronger model for opus / fable: set "aliases.astra" (or a route); until then the main model
   c.slots = { haiku: 'sol', sonnet: 'sol', opus: 'astra', fable: 'astra', ...(f.slots || {}) };
-  // rev 4: prompt caching + cost tracking. promptCacheKey keeps every chat on the provider's same cache; prices are USD per 1M tokens, cache = share of the input price paid for a cached token
+  // rev 4: prompt caching + cost tracking. promptCacheKey keeps every chat on the provider's same cache; prices are USD per 1M tokens, group = account multiplier, cache = share of input price paid for a cached token
   c.cacheKey = !/^(0|false|no|off)$/i.test(String(f.promptCacheKey !== undefined ? f.promptCacheKey : (env('PROXY_PROMPT_CACHE_KEY') || 'on')));
   c.cacheRetention = String(f.cacheRetention || env('PROXY_CACHE_RETENTION') || '');
   if (f.fallback && [].concat(f.fallback).length) { c.retries = Math.min(c.retries, 2); c.rlRetries = Math.min(c.rlRetries, 1); }   // another provider is waiting: do not sit in long retry loops
@@ -96,9 +96,9 @@ function loadConfig() {
   const rate = (v) => typeof v === 'number' || (typeof v === 'string' && v.trim()) ? Number(v) : NaN;
   for (const [model, v] of Object.entries(f.prices || {})) {
     if (!v || typeof v !== 'object') continue;
-    const input = rate(v.in ?? c.prices[model]?.in), output = rate(v.out ?? c.prices[model]?.out), cache = rate(v.cache);
-    if ([input, output].every((n) => Number.isFinite(n) && n >= 0)) {
-      c.prices[model] = { in: input, out: output, cache: Number.isFinite(cache) && cache >= 0 ? cache : null };
+    const input = rate(v.in ?? c.prices[model]?.in), output = rate(v.out ?? c.prices[model]?.out), cache = rate(v.cache), group = v.group === undefined ? 1 : rate(v.group);
+    if ([input, output, group].every((n) => Number.isFinite(n) && n >= 0)) {
+      c.prices[model] = { in: input, out: output, cache: Number.isFinite(cache) && cache >= 0 ? cache : null, group };
     }
   }
   c.maxConcurrency = Math.max(c.concurrency, num(pick('maxConcurrency', 'PROXY_MAX_CONCURRENCY'), 0) || c.concurrency * 2);   // hard cap: every chat may always run one request, up to this many in total
@@ -788,14 +788,15 @@ function estimateInput(built, sess, mode = S.apiMode) {
 
 function priceRequest(usage, rates) {
   if (!rates) return { usd: null, knownUsd: null, note: 'model rate unavailable' };
-  const outputUsd = (usage.out * rates.out) / 1e6;
+  const group = rates.group ?? 1;
+  const outputUsd = (usage.out * rates.out * group) / 1e6;
   if (usage.in > 0 && usage.cached == null && rates.cache !== 1) {
     return { usd: null, knownUsd: outputUsd, note: 'cache usage unreported' };
   }
   const cached = usage.cached ?? 0;
-  const knownUsd = ((usage.in - cached) * rates.in) / 1e6 + outputUsd;
+  const knownUsd = ((usage.in - cached) * rates.in * group) / 1e6 + outputUsd;
   if (cached > 0 && rates.cache == null) return { usd: null, knownUsd, note: 'cache rate unavailable' };
-  const usd = knownUsd + (cached * rates.in * (rates.cache ?? 0)) / 1e6;
+  const usd = knownUsd + (cached * rates.in * (rates.cache ?? 0) * group) / 1e6;
   return { usd, knownUsd: usd, note: '' };
 }
 
@@ -829,7 +830,7 @@ function account(st, built, sess, u, mode) {   // called after the reply was del
     }
     const model = st.model, cached = u.cached ?? 0, out = u.out, pr = cfg.prices[model], now = Date.now();
     const { usd, knownUsd, note: pricingNote } = priceRequest(u, pr);
-    const nocache = pr ? (u.in * pr.in + out * pr.out) / 1e6 : null;
+    const nocache = pr ? (u.in * pr.in + out * pr.out) * (pr.group ?? 1) / 1e6 : null;
     const est = st.estimate;
     if (est && !est.media && est.raw >= 1024 && u.in / est.raw >= 0.45 && u.in / est.raw <= 2) {
       sess.tokenSamples ??= new Map();

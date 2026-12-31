@@ -24,7 +24,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 (async () => {
   await new Promise((r) => mock.listen(0, '127.0.0.1', r));
   const mport = mock.address().port, base = 31000 + Math.floor(Math.random() * 2000);
-  const live = { prices: { 'gpt-test': { in: 2, out: 10, cache: 0.1 }, 'gpt-test-full-rate': { in: 4, out: 20 } } };
+  const live = { prices: { 'gpt-test': { in: 2, out: 10, cache: 0.1 }, 'gpt-test-full-rate': { in: 4, out: 20 }, 'gpt-test-group': { in: 0.4, out: 0.4, cache: 0.2, group: 0.8 } } };
   const A = startProxy(base, mport, {}, live); await wait(900);
   const msg = (extra) => ({ model: 'gpt-test', max_tokens: 4000, stream: true, thinking: { type: 'enabled', budget_tokens: 8000 }, tools: [READ], messages: [{ role: 'user', content: 'read a.txt' }], ...extra });
 
@@ -165,6 +165,13 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     && Math.abs(fullRate.knownUsd - 0.00088) < 1e-10 && fullRate.pricingNote === 'cache rate unavailable'
     && rateState.recent[0].knownUsd === fullRate.knownUsd && rateState.prices['gpt-test-full-rate'].cache === null,
     'dashboard shows the uncached input and output subtotal when the cached-input rate is missing');
+  state.mode = { singleReply: true };
+  await post(base, '/v1/messages', msg({ stream: false, model: 'gpt-test-group' }));
+  const groupPrice = JSON.parse((await get(base, '/api/state')).text);
+  const grouped = groupPrice.cost.find((row) => row.model === 'gpt-test-group');
+  ok(grouped?.priced && Math.abs(grouped.usd - 0.0000256) < 1e-10
+    && groupPrice.prices['gpt-test-group'].group === 0.8,
+    'configured AgentRouter group multiplier and cached-input ratio are applied to estimated spend', JSON.stringify(grouped));
 
   console.log('4a. Claude Code compaction');
   const retiredDetail = 'Fixture detail to remove after compaction.';
